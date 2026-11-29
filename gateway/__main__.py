@@ -1,6 +1,6 @@
 """radiomesh-radio-gateway: bridge an analog radio (USB audio interface) into the Mumble mesh.
 
-usage: python -m gateway [run|detect|ptt-test SECONDS|tone SECONDS [HZ]|meter [SECONDS]|status]
+usage: python -m gateway [run|detect|ptt-test SECONDS|tone SECONDS [HZ]|meter [SECONDS]|keepalive-probe|status]
 """
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def run(cfg: Config) -> int:
     card = _card(cfg)
     ptt = make_ptt(cfg, card)
     cos = make_cos(cfg, card)
-    mixer = Mixer(cfg.jitter_ms)
+    mixer = Mixer(cfg.jitter_ms, jitter_max_ms=cfg.jitter_max_ms)
     link = MumbleLink(cfg, mixer.push)
     ctl = Controller(cfg, ptt, cos, mixer, link.send)
     audio = _audio(cfg, card, ctl.process)
@@ -105,6 +105,7 @@ def run(cfg: Config) -> int:
             "channel": cfg.mumble_channel,
             "channel_users": link.channel_users(),
             "audio_ok": audio.healthy(),
+            "audio_xruns": getattr(audio, "xruns", 0),
             **ctl.status(),
         }
         st["healthy"] = st["connected"] and st["audio_ok"]
@@ -177,6 +178,11 @@ def detect(cfg: Config) -> int:
         if cfg.ptt_type == "cm108" or cfg.cos_type == "cm108":
             from .hardware import find_hidraw_for
             print(f"== CM108 HID for that card -> {find_hidraw_for(card, cfg.ptt_device)}")
+        from .audio import mixer_controls
+        print("== mixer controls on that card (AUDIO_SPEAKER_LEVEL / AUDIO_MIC_LEVEL apply by capability)")
+        for c in mixer_controls(card):
+            lvl = next((t for t in c["text"] if "%" in t), "")
+            print(f"  {c['name']!r}: {' '.join(sorted(c['caps']))}  {lvl}")
     except RuntimeError as e:
         print(f"== AUDIO_DEVICE: {e}")
     print(f"== mesh nodes for {', '.join(cfg.mumble_nodes) or cfg.mumble_host}")
@@ -227,20 +233,36 @@ def ptt_test(cfg: Config, seconds: float) -> int:
     return 0
 
 
+def _tone_level(cfg: Config) -> float:
+    """The TX peak ceiling: nothing the bridge sends can be louder, so calibrate deviation on it."""
+    return cfg.tx_peak_dbfs
+
+
 def tone(cfg: Config, seconds: float, hz: float) -> int:
-    """Key up and send a tone: use with a deviation meter to set TX_GAIN_DB / AUDIO_SPEAKER_LEVEL."""
+    """Key up and send a tone at the TX ceiling: set max deviation with AUDIO_SPEAKER_LEVEL."""
+    from .dsp import ToneGen
     card = _card(cfg)
     ptt = make_ptt(cfg, card)
-    t = test_tone(seconds, hz, -10.0 + cfg.tx_gain_db)
+    level = _tone_level(cfg)
+    t = test_tone(seconds, hz, level)
+    ka = (ToneGen(cfg.autoptt_keepalive_hz, cfg.autoptt_keepalive_dbfs)
+          if cfg.ptt_type == "audio" and cfg.autoptt_keepalive_hz > 0 else None)
+    lead = int(cfg.tx_delay_ms / 1000 * 48000) if ka is not None else 0
+    t = np.concatenate([np.zeros(lead, np.int16), t])
     pos = [0]
 
     def proc(inb):
         out = t[pos[0]:pos[0] + inb.size]
         pos[0] += inb.size
-        return np.concatenate([out, np.zeros(inb.size - out.size, np.int16)]) if out.size < inb.size else out
+        if out.size < inb.size:
+            out = np.concatenate([out, np.zeros(inb.size - out.size, np.int16)])
+        if ka is not None and pos[0] <= t.size:
+            out = np.clip(out + ka.next(inb.size), -32768, 32767).astype(np.int16)
+        return out
 
     audio = _audio(cfg, card, proc)
-    print(f"keying and sending {hz:.0f} Hz at {-10 + cfg.tx_gain_db:.1f} dBFS for {seconds}s ...")
+    print(f"keying and sending {hz:.0f} Hz at {level:.1f} dBFS (TX_PEAK_DBFS: the loudest the bridge ever sends) "
+          f"for {seconds}s ...\nset AUDIO_SPEAKER_LEVEL so this reads ~90% of the radio's max deviation")
     try:
         ptt.set(True)
         time.sleep(cfg.tx_delay_ms / 1000)
@@ -249,6 +271,57 @@ def tone(cfg: Config, seconds: float, hz: float) -> int:
     finally:
         ptt.set(False)
         audio.stop()
+    return 0
+
+
+PROBE_FREQS = (40.0, 60.0, 3500.0, 4500.0)   # below the radio's mic high-pass / above its voice low-pass
+PROBE_LEVELS = (-42.0, -36.0, -30.0, -24.0, -18.0)
+
+
+def keepalive_probe(cfg: Config) -> int:
+    """Interactive: find the quietest out-of-band tone that keys an auto-PTT cable (APRS-K1 PRO)."""
+    from .dsp import ToneGen
+    card = _card(cfg)
+    cur: list = [None]
+
+    def proc(inb):
+        g = cur[0]
+        return g.next(inb.size).astype(np.int16) if g is not None else np.zeros(inb.size, np.int16)
+
+    audio = _audio(cfg, card, proc)
+    audio.start()
+    print("Watch the radio's TX LED. Each test plays a tone for 2 s. Answer y if the radio keyed\n"
+          "and STAYED keyed for the whole 2 s, n if not, q to stop.\n")
+    found = []
+    try:
+        for hz in PROBE_FREQS:
+            for db in PROBE_LEVELS:
+                input(f"[enter] to play {hz:.0f} Hz at {db:.0f} dBFS ")
+                cur[0] = ToneGen(hz, db)
+                time.sleep(2.0)
+                cur[0] = None
+                ans = input("  keyed the whole time? [y/N/q] ").strip().lower()
+                if ans == "q":
+                    raise KeyboardInterrupt
+                if ans == "y":
+                    found.append((hz, db))
+                    break
+    except (KeyboardInterrupt, EOFError):
+        pass
+    finally:
+        cur[0] = None
+        audio.stop()
+    print()
+    if not found:
+        print("No out-of-band tone keyed the cable. Leave AUTOPTT_KEEPALIVE_HZ=0, or use a CM108/serial\n"
+              "interface with real PTT for voice.")
+        return 1
+    for hz, db in found:
+        print(f"  {hz:.0f} Hz keys at {db:.0f} dBFS")
+    hz, db = found[0]  # lowest frequency that worked: furthest below the radio's mic high-pass
+    print("\nPut this in .env (6 dB margin over the threshold), then listen on a second radio to\n"
+          "make sure the tone isn't audible on the air:\n")
+    print(f"AUTOPTT_KEEPALIVE_HZ={hz:.0f}\nAUTOPTT_KEEPALIVE_DBFS={min(db + 6, -12):.0f}\nTX_DELAY_MS=300")
     return 0
 
 
@@ -315,6 +388,8 @@ def main(argv: list[str]) -> int:
         return ptt_test(cfg, float(argv[1]) if len(argv) > 1 else 2.0)
     if cmd == "tone":
         return tone(cfg, float(argv[1]) if len(argv) > 1 else 5.0, float(argv[2]) if len(argv) > 2 else 1000.0)
+    if cmd == "keepalive-probe":
+        return keepalive_probe(cfg)
     if cmd == "meter":
         return meter(cfg, float(argv[1]) if len(argv) > 1 else 3600.0)
     if cmd == "status":

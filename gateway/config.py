@@ -62,7 +62,14 @@ class Config:
     tx_gain_db: float = field(default_factory=lambda: _f("TX_GAIN_DB", 0.0))   # mesh -> radio
     rx_hpf_hz: float = field(default_factory=lambda: _f("RX_HPF_HZ", 300.0))   # strip CTCSS from radio audio
     tx_hpf_hz: float = field(default_factory=lambda: _f("TX_HPF_HZ", 300.0))   # keep CTCSS band clear on TX
-    jitter_ms: int = field(default_factory=lambda: _i("JITTER_MS", 60))
+    jitter_ms: int = field(default_factory=lambda: _i("JITTER_MS", 100))
+    jitter_max_ms: int = field(default_factory=lambda: _i("JITTER_MAX_MS", 300))
+    audio_latency_ms: int = field(default_factory=lambda: _i("AUDIO_LATENCY_MS", 80))
+    # mesh -> radio level control: AGC to a target RMS, then a hard peak ceiling
+    tx_agc: bool = field(default_factory=lambda: _b("TX_AGC", True))
+    tx_agc_target_dbfs: float = field(default_factory=lambda: _f("TX_AGC_TARGET_DBFS", -24.0))
+    tx_agc_max_gain_db: float = field(default_factory=lambda: _f("TX_AGC_MAX_GAIN_DB", 12.0))
+    tx_peak_dbfs: float = field(default_factory=lambda: _f("TX_PEAK_DBFS", -9.0))
 
     # PTT
     # cm108 | serial | audio (cable/radio keys itself on audio, e.g. BTECH APRS-K1 PRO) | none | sim

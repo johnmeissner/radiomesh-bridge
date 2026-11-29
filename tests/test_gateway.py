@@ -254,3 +254,80 @@ def test_autoptt_without_keepalive_is_silent_when_no_audio(monkeypatch):
     step(ctl, clk, 0.2)
     assert ctl.state == State.TX
     assert not ctl.process(np.zeros(BLOCK, np.int16)).any()
+
+
+def _run_chain(chain, x):
+    return np.concatenate([chain(x[i:i + BLOCK]) for i in range(0, x.size, BLOCK)])
+
+
+def test_tx_agc_levels_talkers_and_respects_ceiling():
+    from gateway.dsp import Agc, Chain
+    for src_db in (-40, -24, -3):  # quiet phone, normal, very hot (would clip a radio mic input)
+        ch = Chain(300, 0, agc=Agc(-24, 12), ceiling_dbfs=-9)
+        x = make_tone(4.0, 800, src_db)
+        y = _run_chain(ch, x)
+        tail = y[3 * SR:]
+        assert np.abs(y).max() <= 32767 * 10 ** (-9 / 20) + 1
+        # -40 dBFS source is limited by max gain (+12): ~ -31 dBFS RMS; the others land on target
+        want = -31 if src_db == -40 else -24
+        assert abs(level_dbfs(tail) - want) < 1.5, (src_db, level_dbfs(tail))
+
+
+def test_ceiling_limiter_without_agc():
+    from gateway.dsp import Chain
+    ch = Chain(0, 0, ceiling_dbfs=-9)
+    y = ch(make_tone(0.1, 1000, 0)[:BLOCK])
+    assert np.abs(y).max() <= 32767 * 10 ** (-9 / 20) + 1 and ch.limited_blocks == 1
+
+
+def test_mixer_grows_jitter_on_bursty_link(monkeypatch):
+    import gateway.dsp as dsp
+    t = [100.0]
+    monkeypatch.setattr(dsp.time, "monotonic", lambda: t[0])
+    m = Mixer(jitter_ms=40, jitter_max_ms=100)
+    pkt = (np.ones(960) * 1000).astype(np.int16).tobytes()
+    for _ in range(6):            # bursty: 2 packets, then the buffer runs dry, then 2 more...
+        m.push(1, pkt); m.push(1, pkt)
+        m.pull(960); m.pull(960)
+        t[0] += 0.04
+        m.pull(960)               # dry
+        t[0] += 0.02
+    assert m.underruns >= 2
+    assert m.jitter_ms()[0] > 40   # buffer deepened after the dry spells
+    for _ in range(10):            # keeps growing on a bad link, but never past the cap
+        t[0] += 0.03; m.push(1, pkt); t[0] += 0.03; m.pull(960); m.pull(960)
+    assert m.jitter_ms()[0] <= 100
+
+
+def test_mixer_controls_parsing(monkeypatch):
+    import subprocess
+    from gateway import audio
+    from gateway.hardware import SoundCard
+    sample = """Simple mixer control 'Speaker',0
+  Capabilities: pvolume pswitch pswitch-joined
+  Playback channels: Front Left - Front Right
+  Front Left: Playback 151 [100%] [0.00dB] [on]
+Simple mixer control 'Mic',0
+  Capabilities: pvolume pvolume-joined cvolume cvolume-joined pswitch pswitch-joined cswitch cswitch-joined
+  Mono: Playback 23 [74%] [0.00dB] [on] Capture 16 [100%] [23.81dB] [on]
+Simple mixer control 'Auto Gain Control',0
+  Capabilities: pswitch pswitch-joined
+"""
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=sample if "scontents" in cmd else "", stderr="")
+    monkeypatch.setattr(audio.subprocess, "run", fake_run)
+    card = SoundCard(1, "Device", "Device", None, "0d8c", "0012")
+    ctrls = audio.mixer_controls(card)
+    assert [c["name"] for c in ctrls] == ["Speaker", "Mic", "Auto Gain Control"]
+
+    class C:  # minimal cfg
+        audio_disable_agc, audio_speaker_level, audio_mic_level = True, "40%", "60%"
+    audio.apply_mixer(C, card)
+    sets = [c[4:] for c in calls if "sset" in c]
+    assert ["sset", "Speaker,0", "playback", "40%", "unmute"] in sets
+    assert ["sset", "Mic,0", "playback", "0%", "mute"] in sets          # monitor path muted, never raised
+    assert ["sset", "Mic,0", "capture", "60%", "cap"] in sets
+    assert ["sset", "Auto Gain Control,0", "off"] in sets

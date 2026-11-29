@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from .dsp import Chain, Mixer, ToneGen, cw_samples, level_dbfs
+from .dsp import Agc, Chain, Mixer, ToneGen, cw_samples, level_dbfs
 from .hardware import COS, PTT, Debounced
 
 log = logging.getLogger("gateway.ctl")
@@ -36,7 +36,9 @@ class Controller:
         self.clock = clock
         self.cos = Debounced(cos, cfg.cos_debounce_ms)
         self.rx_chain = Chain(cfg.rx_hpf_hz, cfg.rx_gain_db)
-        self.tx_chain = Chain(cfg.tx_hpf_hz, cfg.tx_gain_db)
+        self.tx_chain = Chain(cfg.tx_hpf_hz, cfg.tx_gain_db,
+                              agc=Agc(cfg.tx_agc_target_dbfs, cfg.tx_agc_max_gain_db) if cfg.tx_agc else None,
+                              ceiling_dbfs=cfg.tx_peak_dbfs)
         self.state = State.IDLE
         self.lock = threading.RLock()
         now = clock()
@@ -53,6 +55,7 @@ class Controller:
         self.in_dbfs = -120.0
         self.out_dbfs = -120.0
         self.cos_raw = False
+        self.tx_peak = 0.0
         self.keepalive = (ToneGen(cfg.autoptt_keepalive_hz, cfg.autoptt_keepalive_dbfs)
                           if cfg.ptt_type == "audio" and cfg.autoptt_keepalive_hz > 0 else None)
         self.counters = {"rx": 0, "tx": 0, "rx_timeouts": 0, "tx_timeouts": 0, "ids": 0}
@@ -189,6 +192,9 @@ class Controller:
             out = np.zeros(n, np.int16)
         if self.keepalive is not None and st in (State.TX_LEAD, State.TX, State.CWID):
             out = np.clip(out.astype(np.float32) + self.keepalive.next(n), -32768, 32767).astype(np.int16)
+        if st in (State.TX_LEAD, State.TX, State.CWID):
+            pk = int(np.max(np.abs(out.astype(np.int32)))) if n else 0
+            self.tx_peak = max(self.tx_peak * 0.97, pk)
         self.out_dbfs = level_dbfs(out)
         return out
 
@@ -204,6 +210,11 @@ class Controller:
             "in_dbfs": round(self.in_dbfs, 1),
             "out_dbfs": round(self.out_dbfs, 1),
             "talkers": self.mixer.current_talkers(),
+            "tx_peak_dbfs": round(20 * np.log10(self.tx_peak / 32767), 1) if self.tx_peak > 0 else None,
+            "tx_agc_gain_db": round(self.tx_chain.agc.gain_db, 1) if self.tx_chain.agc else None,
+            "tx_limited_blocks": self.tx_chain.limited_blocks,
+            "mesh_underruns": self.mixer.underruns,
+            "jitter_ms": self.mixer.jitter_ms(),
             "counters": dict(self.counters),
         }
 
