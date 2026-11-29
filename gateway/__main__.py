@@ -1,6 +1,6 @@
 """radiomesh-radio-gateway: bridge an analog radio (USB audio interface) into the Mumble mesh.
 
-usage: python -m gateway [run|detect|ptt-test SECONDS|tone SECONDS [HZ]|meter [SECONDS]|status]
+usage: python -m gateway [run|detect|ptt-test SECONDS|tone SECONDS [HZ]|meter [SECONDS]|keepalive-probe [HZ ...]|level-probe|status]
 """
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def run(cfg: Config) -> int:
     card = _card(cfg)
     ptt = make_ptt(cfg, card)
     cos = make_cos(cfg, card)
-    mixer = Mixer(cfg.jitter_ms)
+    mixer = Mixer(cfg.jitter_ms, jitter_max_ms=cfg.jitter_max_ms)
     link = MumbleLink(cfg, mixer.push)
     ctl = Controller(cfg, ptt, cos, mixer, link.send)
     audio = _audio(cfg, card, ctl.process)
@@ -105,6 +105,7 @@ def run(cfg: Config) -> int:
             "channel": cfg.mumble_channel,
             "channel_users": link.channel_users(),
             "audio_ok": audio.healthy(),
+            "audio_xruns": getattr(audio, "xruns", 0),
             **ctl.status(),
         }
         st["healthy"] = st["connected"] and st["audio_ok"]
@@ -177,6 +178,11 @@ def detect(cfg: Config) -> int:
         if cfg.ptt_type == "cm108" or cfg.cos_type == "cm108":
             from .hardware import find_hidraw_for
             print(f"== CM108 HID for that card -> {find_hidraw_for(card, cfg.ptt_device)}")
+        from .audio import mixer_controls
+        print("== mixer controls on that card (AUDIO_SPEAKER_LEVEL / AUDIO_MIC_LEVEL apply by capability)")
+        for c in mixer_controls(card):
+            lvl = next((t for t in c["text"] if "%" in t), "")
+            print(f"  {c['name']!r}: {' '.join(sorted(c['caps']))}  {lvl}")
     except RuntimeError as e:
         print(f"== AUDIO_DEVICE: {e}")
     print(f"== mesh nodes for {', '.join(cfg.mumble_nodes) or cfg.mumble_host}")
@@ -227,20 +233,36 @@ def ptt_test(cfg: Config, seconds: float) -> int:
     return 0
 
 
+def _tone_level(cfg: Config) -> float:
+    """The TX peak ceiling: nothing the bridge sends can be louder, so calibrate deviation on it."""
+    return cfg.tx_peak_dbfs
+
+
 def tone(cfg: Config, seconds: float, hz: float) -> int:
-    """Key up and send a tone: use with a deviation meter to set TX_GAIN_DB / AUDIO_SPEAKER_LEVEL."""
+    """Key up and send a tone at the TX ceiling: set max deviation with AUDIO_SPEAKER_LEVEL."""
+    from .dsp import ToneGen
     card = _card(cfg)
     ptt = make_ptt(cfg, card)
-    t = test_tone(seconds, hz, -10.0 + cfg.tx_gain_db)
+    level = _tone_level(cfg)
+    t = test_tone(seconds, hz, level)
+    ka = (ToneGen(cfg.autoptt_keepalive_hz, cfg.autoptt_keepalive_dbfs)
+          if cfg.ptt_type == "audio" and cfg.autoptt_keepalive_hz > 0 else None)
+    lead = int(cfg.tx_delay_ms / 1000 * 48000) if ka is not None else 0
+    t = np.concatenate([np.zeros(lead, np.int16), t])
     pos = [0]
 
     def proc(inb):
         out = t[pos[0]:pos[0] + inb.size]
         pos[0] += inb.size
-        return np.concatenate([out, np.zeros(inb.size - out.size, np.int16)]) if out.size < inb.size else out
+        if out.size < inb.size:
+            out = np.concatenate([out, np.zeros(inb.size - out.size, np.int16)])
+        if ka is not None and pos[0] <= t.size:
+            out = np.clip(out + ka.next(inb.size), -32768, 32767).astype(np.int16)
+        return out
 
     audio = _audio(cfg, card, proc)
-    print(f"keying and sending {hz:.0f} Hz at {-10 + cfg.tx_gain_db:.1f} dBFS for {seconds}s ...")
+    print(f"keying and sending {hz:.0f} Hz at {level:.1f} dBFS (TX_PEAK_DBFS: the loudest the bridge ever sends) "
+          f"for {seconds}s ...\nset AUDIO_SPEAKER_LEVEL so this reads ~90% of the radio's max deviation")
     try:
         ptt.set(True)
         time.sleep(cfg.tx_delay_ms / 1000)
@@ -249,6 +271,129 @@ def tone(cfg: Config, seconds: float, hz: float) -> int:
     finally:
         ptt.set(False)
         audio.stop()
+    return 0
+
+
+# Least audible on the air first: far above the radio's voice low-pass (and the receiver's de-emphasis),
+# then just above it, then below the mic high-pass.
+PROBE_FREQS = (12000.0, 9000.0, 7000.0, 6000.0, 4500.0, 3500.0, 60.0, 40.0)
+PROBE_LEVELS = (-48.0, -42.0, -36.0, -30.0, -24.0, -18.0, -12.0)
+VOICE_LEVELS = (-9.0, -12.0, -15.0, -18.0, -21.0, -24.0, -27.0, -30.0, -33.0, -36.0)
+
+
+def keepalive_probe(cfg: Config, freqs: tuple[float, ...] = PROBE_FREQS) -> int:
+    """Interactive: find the least audible tone that keys an auto-PTT cable (APRS-K1 PRO).
+
+    Frequencies are tried in order of preference; the first one that keys wins.
+    """
+    from .dsp import ToneGen
+    card = _card(cfg)
+    cur: list = [None]
+
+    def proc(inb):
+        g = cur[0]
+        return g.next(inb.size).astype(np.int16) if g is not None else np.zeros(inb.size, np.int16)
+
+    audio = _audio(cfg, card, proc)
+    audio.start()
+    print("Watch the radio's TX LED. Each test plays a tone for 2 s. Answer y if the radio keyed\n"
+          "and STAYED keyed for the whole 2 s, n if not, s to skip to the next frequency, q to stop.\n")
+    found = []
+    try:
+        for hz in freqs:
+            if found:
+                break
+            for db in PROBE_LEVELS:
+                input(f"[enter] to play {hz:.0f} Hz at {db:.0f} dBFS ")
+                cur[0] = ToneGen(hz, db)
+                time.sleep(2.0)
+                cur[0] = None
+                ans = input("  keyed the whole time? [y/N/q] ").strip().lower()
+                if ans == "q":
+                    raise KeyboardInterrupt
+                if ans == "s":
+                    break
+                if ans == "y":
+                    found.append((hz, db))
+                    break
+    except (KeyboardInterrupt, EOFError):
+        pass
+    finally:
+        cur[0] = None
+        audio.stop()
+    print()
+    if not found:
+        print("No out-of-band tone keyed the cable. Leave AUTOPTT_KEEPALIVE_HZ=0, or use a CM108/serial\n"
+              "interface with real PTT for voice.")
+        return 1
+    hz, db = found[0]
+    print(f"  {hz:.0f} Hz keys at {db:.0f} dBFS")
+    print("\nPut this in .env (6 dB margin over the threshold), then listen on a second radio while\n"
+          "someone talks from the mesh. If the tone is still audible, run keepalive-probe again and\n"
+          "answer s at this frequency to try the next one, or try AUTOPTT_KEEPALIVE_DUCK_DB (README).\n")
+    print(f"AUTOPTT_KEEPALIVE_HZ={hz:.0f}\nAUTOPTT_KEEPALIVE_DBFS={min(db + 6, -12):.0f}\nTX_DELAY_MS=300")
+    return 0
+
+
+def level_probe(cfg: Config) -> int:
+    """Interactive: step a 1 kHz tone down until it sounds clean on a second radio -> TX_PEAK_DBFS."""
+    from .dsp import ToneGen
+    if cfg.ptt_type == "audio" and cfg.autoptt_keepalive_hz <= 0:
+        print("PTT_TYPE=audio without a keep-alive: quiet test tones won't key the cable.\n"
+              "Run keepalive-probe first and put its lines in .env.")
+        return 1
+    card = _card(cfg)
+    ptt = make_ptt(cfg, card)
+    ka = (ToneGen(cfg.autoptt_keepalive_hz, cfg.autoptt_keepalive_dbfs)
+          if cfg.ptt_type == "audio" else None)
+    cur: list = [None]
+
+    def proc(inb):
+        out = np.zeros(inb.size, np.float32)
+        if cur[0] is not None:
+            out += cur[0].next(inb.size)
+            if ka is not None:
+                out += ka.next(inb.size)
+        return np.clip(out, -32768, 32767).astype(np.int16)
+
+    audio = _audio(cfg, card, proc)
+    audio.start()
+    print(f"Listen on a second radio. Hardware level AUDIO_SPEAKER_LEVEL={cfg.audio_speaker_level or 'unchanged'}.\n"
+          "Each step keys up and plays 1 kHz for 3 s, starting loud. Answer y at the FIRST level that\n"
+          "sounds clean (a pure whistle, no buzz/rasp, radio keyed the whole time), q to stop.\n")
+    chosen = None
+    try:
+        for db in VOICE_LEVELS:
+            input(f"[enter] to play {db:.0f} dBFS ")
+            ptt.set(True)
+            time.sleep(cfg.tx_delay_ms / 1000 if ka is None else 0)
+            if ka is not None:
+                cur[0] = ToneGen(0.0, -120.0)        # keep-alive only for the lead-in
+                time.sleep(max(cfg.tx_delay_ms, 300) / 1000)
+            cur[0] = ToneGen(1000.0, db)
+            time.sleep(3.0)
+            cur[0] = None
+            ptt.set(False)
+            ans = input("  clean and keyed the whole time? [y/N/q] ").strip().lower()
+            if ans == "q":
+                break
+            if ans == "y":
+                chosen = db
+                break
+    except (KeyboardInterrupt, EOFError):
+        pass
+    finally:
+        cur[0] = None
+        ptt.set(False)
+        audio.stop()
+    print()
+    if chosen is None:
+        print("No level chosen. If even -36 dBFS distorts, the problem is not level: check the cable seating\n"
+              "in the K1 jack and try a second radio.")
+        return 1
+    peak = chosen - 3  # 3 dB headroom under the first clean level
+    print(f"Put this in .env (voice peaks will never exceed it; speech averages ~15 dB lower):\n\n"
+          f"TX_PEAK_DBFS={peak:.0f}")
     return 0
 
 
@@ -309,12 +454,24 @@ def main(argv: list[str]) -> int:
     cmd = argv[0] if argv else "run"
     if cmd == "run":
         return run(cfg)
+    try:
+        return _tool(cfg, cmd, argv)
+    except RuntimeError as e:
+        print(f"error: {e}")
+        return 1
+
+
+def _tool(cfg: Config, cmd: str, argv: list[str]) -> int:
     if cmd == "detect":
         return detect(cfg)
     if cmd == "ptt-test":
         return ptt_test(cfg, float(argv[1]) if len(argv) > 1 else 2.0)
     if cmd == "tone":
         return tone(cfg, float(argv[1]) if len(argv) > 1 else 5.0, float(argv[2]) if len(argv) > 2 else 1000.0)
+    if cmd == "level-probe":
+        return level_probe(cfg)
+    if cmd == "keepalive-probe":
+        return keepalive_probe(cfg, tuple(float(a) for a in argv[1:]) or PROBE_FREQS)
     if cmd == "meter":
         return meter(cfg, float(argv[1]) if len(argv) > 1 else 3600.0)
     if cmd == "status":

@@ -23,14 +23,42 @@ def level_dbfs(x: np.ndarray) -> float:
     return 20.0 * math.log10(rms) if rms > 1e-6 else -120.0
 
 
-def to_int16(x: np.ndarray) -> np.ndarray:
-    """Soft-knee limiter above -1 dBFS, then convert float32 [-32768..] to int16."""
-    lim = 32768.0 * 0.89
+def to_int16(x: np.ndarray, ceiling_dbfs: float = -1.0) -> np.ndarray:
+    """Soft-knee peak limiter: output never exceeds `ceiling_dbfs`; knee starts 1 dB below it."""
+    ceil = 32767.0 * db_to_lin(min(ceiling_dbfs, 0.0))
+    knee = ceil * 0.89
     y = x.astype(np.float32)
-    over = np.abs(y) > lim
+    over = np.abs(y) > knee
     if over.any():
-        y[over] = np.sign(y[over]) * (lim + (32767.0 - lim) * np.tanh((np.abs(y[over]) - lim) / (32767.0 - lim)))
+        y[over] = np.sign(y[over]) * (knee + (ceil - knee) * np.tanh((np.abs(y[over]) - knee) / (ceil - knee)))
     return np.clip(y, -32768, 32767).astype(np.int16)
+
+
+class Agc:
+    """Slow automatic gain control: brings each talker to `target_dbfs` RMS.
+
+    Mumble talkers arrive at wildly different levels (phone AGC, desktop mics, other
+    gateways). Only signal above the gate moves the gain, so pauses and noise are not
+    pumped up; the gain ramps across each block so there is no zipper noise.
+    """
+
+    def __init__(self, target_dbfs: float = -24.0, max_gain_db: float = 12.0, min_gain_db: float = -30.0,
+                 gate_dbfs: float = -50.0, attack_ms: float = 80.0, release_ms: float = 1500.0):
+        self.target, self.max, self.min, self.gate = target_dbfs, max_gain_db, min_gain_db, gate_dbfs
+        self.attack_ms, self.release_ms = attack_ms, release_ms
+        self.gain_db = 0.0
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        n = x.size
+        lvl = level_dbfs(x)
+        new = self.gain_db
+        if lvl > self.gate:
+            want = min(self.max, max(self.min, self.target - lvl))
+            tau = self.attack_ms if want < self.gain_db else self.release_ms
+            new = self.gain_db + (want - self.gain_db) * (1 - math.exp(-(n / SR * 1000) / tau))
+        ramp = np.linspace(db_to_lin(self.gain_db), db_to_lin(new), n, dtype=np.float32)
+        self.gain_db = new
+        return x.astype(np.float32) * ramp
 
 
 class HighPass:
@@ -75,14 +103,24 @@ class HighPass:
 
 
 class Chain:
-    """HPF -> gain -> limiter, int16 in / int16 out."""
+    """HPF -> [AGC] -> gain -> peak limiter at `ceiling_dbfs`, int16 in / int16 out."""
 
-    def __init__(self, hpf_hz: float, gain_db: float):
+    def __init__(self, hpf_hz: float, gain_db: float, agc: Agc | None = None, ceiling_dbfs: float = -1.0):
         self.hpf = HighPass(hpf_hz)
         self.gain = db_to_lin(gain_db)
+        self.agc = agc
+        self.ceiling = ceiling_dbfs
+        self._ceil_lin = 32767.0 * db_to_lin(min(ceiling_dbfs, 0.0)) * 0.89
+        self.limited_blocks = 0  # blocks where the limiter had to act (signal hotter than the ceiling)
 
     def __call__(self, x: np.ndarray) -> np.ndarray:
-        return to_int16(self.hpf.process(x) * self.gain)
+        y = self.hpf.process(x)
+        if self.agc is not None:
+            y = self.agc.process(y)
+        y = y * self.gain
+        if y.size and float(np.max(np.abs(y))) > self._ceil_lin:
+            self.limited_blocks += 1
+        return to_int16(y, self.ceiling)
 
 
 # --------------------------------------------------------------------------- CW ID
@@ -160,20 +198,29 @@ class ToneGen:
 
 # --------------------------------------------------------------------------- mesh -> radio mixer
 class _Stream:
-    __slots__ = ("buf", "size", "primed", "last")
+    __slots__ = ("buf", "size", "primed", "last", "target", "dry_at")
 
-    def __init__(self):
+    def __init__(self, target: int):
         self.buf: deque[np.ndarray] = deque()
         self.size = 0
         self.primed = False
         self.last = 0.0
+        self.target = target  # jitter buffer depth (samples); grows on underruns
+        self.dry_at = 0.0     # when the buffer last ran empty
 
 
 class Mixer:
-    """Per-talker jitter buffers for audio arriving from Mumble, mixed on demand."""
+    """Per-talker jitter buffers for audio arriving from Mumble, mixed on demand.
 
-    def __init__(self, jitter_ms: int = 60, max_ms: int = 2000):
+    pymumble carries voice over the TCP control connection, so packets arrive in bursts.
+    Each talker starts with `jitter_ms` of buffering; every underrun while the talker is
+    still sending adds 20 ms (up to `jitter_max_ms`) so a bursty link stops chopping.
+    """
+
+    def __init__(self, jitter_ms: int = 100, max_ms: int = 2000, jitter_max_ms: int = 300):
         self.jitter = int(SR * jitter_ms / 1000)
+        self.jitter_max = max(self.jitter, int(SR * jitter_max_ms / 1000))
+        self.underruns = 0
         self.max = int(SR * max_ms / 1000)
         self.streams: dict[int, _Stream] = {}
         self.lock = threading.Lock()
@@ -186,13 +233,18 @@ class Mixer:
         with self.lock:
             s = self.streams.get(session)
             if s is None:
-                s = self.streams[session] = _Stream()
+                s = self.streams[session] = _Stream(self.jitter)
+            if s.size == 0 and s.dry_at and now - s.dry_at < 0.5:
+                # buffer ran dry and the talker resumed right after: the link is burstier than our buffer
+                self.underruns += 1
+                s.target = min(self.jitter_max, s.target + SR // 50)
+                s.dry_at = 0.0
             s.buf.append(a)
             s.size += a.size
             s.last = now
             while s.size > self.max and s.buf:  # drop oldest if we fall far behind
                 s.size -= s.buf.popleft().size
-            if s.size >= self.jitter:
+            if s.size >= s.target:
                 s.primed = True
             self.last_push = now
             self.talkers[session] = name
@@ -211,7 +263,7 @@ class Mixer:
             for sess in list(self.streams):
                 s = self.streams[sess]
                 # start a talker once its jitter buffer fills, or if its packets stopped coming
-                if not s.primed and s.size and now - s.last > self.jitter / SR:
+                if not s.primed and s.size and now - s.last > s.target / SR:
                     s.primed = True
                 if not s.primed:
                     continue
@@ -228,7 +280,9 @@ class Mixer:
                     pos += take
                     need -= take
                 if s.size == 0:
-                    s.primed = False  # underrun: re-buffer before resuming
+                    if s.primed:
+                        s.dry_at = now
+                    s.primed = False  # re-buffer before resuming
                     if now - s.last > 1.0:
                         del self.streams[sess]
                         self.talkers.pop(sess, None)
@@ -237,6 +291,10 @@ class Mixer:
     def discard(self) -> None:
         with self.lock:
             self.streams.clear()
+
+    def jitter_ms(self) -> list[int]:
+        with self.lock:
+            return [int(s.target * 1000 / SR) for s in self.streams.values()]
 
     def current_talkers(self) -> list[str]:
         now = time.monotonic()

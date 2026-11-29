@@ -102,6 +102,9 @@ assert active.size, "gateway played nothing to the radio"
 voice = out[active[0]:active[0] + int(1.5 * SR)]
 print(f"mesh->radio: {active.size / SR:.2f}s of audio out, dominant {dominant_hz(voice):.0f} Hz")
 assert abs(dominant_hz(voice) - 600) < 20
+peak_db = 20 * np.log10(np.abs(voice).max() / 32767)
+print(f"mesh->radio peak {peak_db:.1f} dBFS (talker sent -10 dBFS; TX ceiling -9 + keep-alive)")
+assert peak_db < -8.0, "TX audio above the peak ceiling"
 assert "tx_lead -> tx" in out_log and "tx -> cwid" in out_log
 if AUTOPTT:
     # keep-alive must fill every gap from first keyup to the end of the ID (no unkey mid-transmission)

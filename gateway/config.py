@@ -56,13 +56,23 @@ class Config:
     audio_backend: str = field(default_factory=lambda: _s("AUDIO_BACKEND", "alsa").lower())
     audio_device: str = field(default_factory=lambda: _s("AUDIO_DEVICE", "auto"))
     audio_mic_level: str = field(default_factory=lambda: _s("AUDIO_MIC_LEVEL"))
-    audio_speaker_level: str = field(default_factory=lambda: _s("AUDIO_SPEAKER_LEVEL"))
+    # Hardware playback level. Blank: 100% for auto-PTT cables (they need a strong signal to key;
+    # voice level is then set in software with TX_PEAK_DBFS), otherwise left as is.
+    audio_speaker_level: str = field(default_factory=lambda: _s(
+        "AUDIO_SPEAKER_LEVEL", "100%" if _s("PTT_TYPE", "cm108").lower() == "audio" else ""))
     audio_disable_agc: bool = field(default_factory=lambda: _b("AUDIO_DISABLE_AGC", True))
     rx_gain_db: float = field(default_factory=lambda: _f("RX_GAIN_DB", 0.0))   # radio -> mesh
     tx_gain_db: float = field(default_factory=lambda: _f("TX_GAIN_DB", 0.0))   # mesh -> radio
     rx_hpf_hz: float = field(default_factory=lambda: _f("RX_HPF_HZ", 300.0))   # strip CTCSS from radio audio
     tx_hpf_hz: float = field(default_factory=lambda: _f("TX_HPF_HZ", 300.0))   # keep CTCSS band clear on TX
-    jitter_ms: int = field(default_factory=lambda: _i("JITTER_MS", 60))
+    jitter_ms: int = field(default_factory=lambda: _i("JITTER_MS", 100))
+    jitter_max_ms: int = field(default_factory=lambda: _i("JITTER_MAX_MS", 300))
+    audio_latency_ms: int = field(default_factory=lambda: _i("AUDIO_LATENCY_MS", 80))
+    # mesh -> radio level control: AGC to a target RMS, then a hard peak ceiling
+    tx_agc: bool = field(default_factory=lambda: _b("TX_AGC", True))
+    tx_agc_target_dbfs: float = field(default_factory=lambda: _f("TX_AGC_TARGET_DBFS", -24.0))
+    tx_agc_max_gain_db: float = field(default_factory=lambda: _f("TX_AGC_MAX_GAIN_DB", 12.0))
+    tx_peak_dbfs: float = field(default_factory=lambda: _f("TX_PEAK_DBFS", -9.0))
 
     # PTT
     # cm108 | serial | audio (cable/radio keys itself on audio, e.g. BTECH APRS-K1 PRO) | none | sim
@@ -75,6 +85,9 @@ class Config:
     # through pauses (and during TX_DELAY). 0 = off.
     autoptt_keepalive_hz: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_HZ", 0.0))
     autoptt_keepalive_dbfs: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_DBFS", -30.0))
+    # Lower the keep-alive by this many dB while voice is present (0 = off). Only safe if speech
+    # alone keeps the cable keyed; test before relying on it.
+    autoptt_keepalive_duck_db: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_DUCK_DB", 0.0))
 
     # COS / carrier detect
     cos_type: str = field(default_factory=lambda: _s("COS_TYPE", "cm108").lower())  # cm108|serial|vox|none|sim
@@ -102,6 +115,11 @@ class Config:
     cwid_tone_hz: float = field(default_factory=lambda: _f("CWID_TONE_HZ", 800.0))
     cwid_level_dbfs: float = field(default_factory=lambda: _f("CWID_LEVEL_DBFS", -12.0))
 
+    # diagnostics: stereo WAV per transmission (see controller.Recorder)
+    debug_record: bool = field(default_factory=lambda: _b("DEBUG_RECORD", False))
+    debug_record_dir: str = field(default_factory=lambda: _s("DEBUG_RECORD_DIR", "/data/recordings"))
+    debug_record_keep: int = field(default_factory=lambda: _i("DEBUG_RECORD_KEEP", 20))
+
     # health endpoint
     health_bind: str = field(default_factory=lambda: _s("HEALTH_BIND", "127.0.0.1:8088"))
 
@@ -109,6 +127,11 @@ class Config:
     sim_input_wav: str = field(default_factory=lambda: _s("SIM_INPUT_WAV"))
     sim_output_wav: str = field(default_factory=lambda: _s("SIM_OUTPUT_WAV"))
     sim_cos_schedule: str = field(default_factory=lambda: _s("SIM_COS_SCHEDULE"))
+
+    @property
+    def tx_agc_effective_target(self) -> float:
+        """AGC target kept >= 15 dB under the ceiling so speech peaks fit instead of being squashed."""
+        return min(self.tx_agc_target_dbfs, self.tx_peak_dbfs - 15.0)
 
     def validate(self) -> None:
         if not self.mumble_host and not self.mumble_nodes:

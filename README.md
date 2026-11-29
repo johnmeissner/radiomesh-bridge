@@ -33,8 +33,9 @@ amd64 and arm64 (Raspberry Pi 4/5) are built by GitHub Actions: `ghcr.io/johnmei
 - **Repeater-controller logic:** half-duplex arbitration (radio or mesh priority), TX delay, hang times, debounced
   COS, a COS-ignore window after unkey, and RX/TX time-out timers with lockout. A stuck COS or a runaway talker
   can't hold the channel.
-- **Audio:** per-talker jitter buffers that mix several simultaneous mesh talkers. 300 Hz linear-phase high-pass
-  filters strip CTCSS from receive audio and keep it out of transmit audio. Gain and soft limiter.
+- **Audio:** per-talker adaptive jitter buffers that mix several simultaneous mesh talkers. Transmit AGC so every
+  talker goes out at the same level, and a hard peak ceiling so nothing over-deviates. 300 Hz linear-phase
+  high-pass filters strip CTCSS from receive audio and keep it out of transmit audio.
 - **Auto-PTT keep-alive** (optional, for cables like the APRS-K1 PRO): a low tone held under the audio while keyed,
   so the cable doesn't drop PTT between words.
 - **CW ID** (optional): sent at the end of a transmission when due, or as a pending ID once the interval passes.
@@ -59,28 +60,57 @@ decides the radio is receiving when the audio level rises (VOX). The defaults in
 - **Radio TOT** a little longer than `TX_TIMEOUT_S` (e.g. 240 s) as a backstop.
 - **Volume knob:** this sets the receive level into the bridge. Set it once with `meter`, then leave it.
 
-**Setup:**
+**Setup**, in this order. The tools need the sound card to themselves, so stop the service first.
+
+The cable needs a **strong** signal to key and the radio needs a **weak** one for clean audio, so the two are set
+separately. The cable's hardware level stays at 100% (`AUDIO_SPEAKER_LEVEL=100%`). An out-of-band keep-alive tone
+does the keying, and the voice level is set in software with `TX_PEAK_DBFS`. Don't turn `AUDIO_SPEAKER_LEVEL`
+down: below the cable's trigger level nothing transmits at all.
 
 ```bash
-docker compose run --rm radio-gateway detect        # the APRS-K1 PRO shows up as a USB sound card
-docker compose run --rm radio-gateway ptt-test 3    # plays a 1 kHz tone: the radio must key for 3 s
-docker compose run --rm radio-gateway meter         # open squelch / talk on another radio:
-                                                    #   COS=ON with voice, off when quiet
-docker compose run --rm radio-gateway tone 5 1000   # TX level: adjust AUDIO_SPEAKER_LEVEL / TX_GAIN_DB
+docker compose stop radio-gateway
+docker compose run --rm radio-gateway detect           # cable = USB sound card, its 'PCM' control at 100%
+docker compose run --rm radio-gateway keepalive-probe  # 1) a tone that keys the cable -> 3 lines for .env
+docker compose run --rm radio-gateway level-probe      # 2) voice level, loud to quiet -> TX_PEAK_DBFS for .env
+docker compose run --rm radio-gateway meter            # 3) receive level / VOX
+docker compose up -d
 ```
 
-1. **Receive level:** run `meter` with squelch closed. The level should sit well below `VOX_THRESHOLD_DBFS`
+1. **`keepalive-probe`** plays out-of-band tones at rising levels, least audible first: 12, 9, 7 and 6 kHz (far
+   above the radio's voice filter), then 4.5/3.5 kHz, then 60/40 Hz. Answer y when the radio stays keyed for the
+   whole 2 s. It stops at the first frequency that works and prints `AUTOPTT_KEEPALIVE_HZ`,
+   `AUTOPTT_KEEPALIVE_DBFS` and `TX_DELAY_MS`. This fixes cut-off first words and drop-outs.
+
+   Then listen on a second radio while someone talks from the mesh:
+   - **The tone is audible:** run the probe again and answer `s` to skip that frequency. To test one frequency
+     directly: `keepalive-probe 10000`.
+   - **Only the lower frequencies key the cable:** try `AUTOPTT_KEEPALIVE_DUCK_DB=20`. The tone then drops back
+     while someone is talking and only fills the pauses. Check for mid-sentence drop-outs afterwards: ducking
+     works only if speech alone holds the cable keyed.
+2. **`level-probe`** keys up and plays a 1 kHz tone from -9 dBFS downwards. Answer y at the first step that sounds
+   like a pure whistle on a second radio, with no buzz or rasp and keyed the whole time. It prints `TX_PEAK_DBFS`
+   (3 dB under that step). Voice peaks never exceed it, and the AGC keeps average speech about 15 dB lower.
+3. **Receive level:** run `meter` with squelch closed. The level should sit well below `VOX_THRESHOLD_DBFS`
    (-35 dBFS). On a received signal, voice peaks should reach about -12 dBFS; adjust the volume knob, then
    `AUDIO_MIC_LEVEL` / `RX_GAIN_DB`.
-2. **Transmit level:** with `tone 5 1000`, set about 60% of rated deviation (≈1.5 kHz narrowband, ≈3 kHz
-   wideband) using another radio or a deviation meter. Over-driving distorts badly on these radios.
-3. **Drop-outs between words:** with no keep-alive, the cable unkeys when speech pauses longer than its own hang
-   time, which chops transmissions and causes squelch bursts. If you hear that on a test, enable the keep-alive:
-   - Run `AUTOPTT_KEEPALIVE_HZ=25 docker compose run --rm -e AUTOPTT_KEEPALIVE_HZ radio-gateway ptt-test 3`.
-     If the radio keys from the 25 Hz tone alone, set `AUTOPTT_KEEPALIVE_HZ=25` in `.env`. If it doesn't, raise
-     `AUTOPTT_KEEPALIVE_DBFS` (e.g. -24), or try 3400 Hz, which is above most radios' voice band.
-   - With the keep-alive on, also set `TX_DELAY_MS=250`. The cable then keys before the first word and stays
-     keyed through `TX_HANG_MS`.
+
+**Still clipping?** `docker compose exec radio-gateway python -m gateway status` shows what's happening:
+
+| Field | Meaning |
+|---|---|
+| `tx_limited_blocks` climbing | mesh audio is hitting the ceiling; normal for loud talkers. If it sounds distorted, lower `TX_PEAK_DBFS` |
+| `tx_agc_gain_db` | how much the AGC is boosting or cutting the current talker |
+| `mesh_underruns` climbing, `jitter_ms` near 300 | the link to the node is bursty; gaps are network, not radio. Check node latency in `detect` |
+| `audio_xruns` climbing | sound-card buffer underruns (crackles); raise `AUDIO_LATENCY_MS` to 150 |
+
+To find where the clipping happens, set `DEBUG_RECORD=true` and restart. Each transmission is saved as a stereo WAV
+in `./data/recordings`: the left channel is the mesh audio as it arrived, and the right channel is exactly what
+was sent to the cable.
+
+- **Left channel already clipped:** the problem is upstream: the talker's mic/app, or the mesh links.
+- **Left clean, right clipped:** the bridge is overdriving the audio; lower `TX_PEAK_DBFS`.
+- **Both clean but the radio sounds clipped:** the level after the cable is too hot. Lower `TX_PEAK_DBFS`
+  (for auto-PTT cables, not `AUDIO_SPEAKER_LEVEL`).
 
 ## Wiring a CM108 fob
 
@@ -158,9 +188,12 @@ Every setting is in [`.env.example`](.env.example) with comments. The most used 
 | `MUMBLE_HOST` / `MUMBLE_NODES` | `mumble.radiomesh.me` / – | where to find nodes |
 | `MUMBLE_PASSWORD`, `MUMBLE_CHANNEL`, `MUMBLE_TOKENS` | – / `Radio` / – | server password, room, ACL tokens |
 | `PTT_TYPE` / `COS_TYPE` | `audio` / `vox` (APRS-K1 PRO) | see the interface table |
-| `AUTOPTT_KEEPALIVE_HZ`, `AUTOPTT_KEEPALIVE_DBFS` | 0 (off) / -30 | holds auto-PTT cables keyed |
+| `AUTOPTT_KEEPALIVE_HZ`, `AUTOPTT_KEEPALIVE_DBFS` | 0 (off) / -30 | holds auto-PTT cables keyed (`keepalive-probe`) |
+| `AUDIO_SPEAKER_LEVEL` | 100% for auto-PTT | hardware level; keep high so the cable keys |
+| `TX_PEAK_DBFS` | -9 | voice volume / max transmit level (`level-probe`) |
+| `TX_AGC`, `TX_AGC_TARGET_DBFS` | on / -24 | levels mesh talkers |
 | `VOX_THRESHOLD_DBFS`, `VOX_HANG_MS` | -35 / 600 | VOX carrier detect |
-| `RX_GAIN_DB`, `TX_GAIN_DB`, `AUDIO_MIC_LEVEL`, `AUDIO_SPEAKER_LEVEL` | 0 | levels |
+| `RX_GAIN_DB`, `TX_GAIN_DB`, `AUDIO_MIC_LEVEL` | 0 / 0 / – | trims |
 | `TX_DELAY_MS`, `TX_HANG_MS`, `RX_HANG_MS` | 0 / 600 / 250 | timing |
 | `TX_TIMEOUT_S`, `RX_TIMEOUT_S` | 180 | time-out timers |
 | `PRIORITY` | `radio` | who wins on doubling |

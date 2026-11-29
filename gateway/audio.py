@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import logging
+import glob
 import os
+import re
 import subprocess
 import threading
 import time
@@ -41,21 +43,71 @@ def _amixer(card: SoundCard, *args: str) -> None:
         log.debug("amixer %s: %s", " ".join(args), r.stderr.strip())
 
 
+def mixer_controls(card: SoundCard) -> list[dict]:
+    """Parse `amixer scontents`: [{name, index, caps:set, text}] for every simple control.
+
+    Control names differ per chip (CM108: Speaker/Mic, others: PCM/Headphone/Capture...),
+    so levels are applied by capability (pvolume/cvolume) instead of by name.
+    """
+    r = subprocess.run(["amixer", "-c", str(card.index), "scontents"], capture_output=True, text=True)
+    out, cur = [], None
+    for line in r.stdout.splitlines():
+        m = re.match(r"Simple mixer control '(.+)',(\d+)", line)
+        if m:
+            cur = {"name": m.group(1), "index": int(m.group(2)), "caps": set(), "text": []}
+            out.append(cur)
+        elif cur is not None:
+            if line.strip().startswith("Capabilities:"):
+                cur["caps"] = set(line.split(":", 1)[1].split())
+            cur["text"].append(line.strip())
+    return out
+
+
 def apply_mixer(cfg, card: SoundCard) -> None:
-    """Set fob mixer levels. CM108 controls are usually 'Mic' (capture) and 'Speaker' (playback)."""
-    if cfg.audio_disable_agc:
-        _amixer(card, "sset", "Auto Gain Control", "off")
-    if cfg.audio_mic_level:
-        _amixer(card, "sset", "Mic", "capture", cfg.audio_mic_level, "cap")
-    if cfg.audio_speaker_level:
-        _amixer(card, "sset", "Speaker", cfg.audio_speaker_level, "unmute")
-        _amixer(card, "sset", "PCM", cfg.audio_speaker_level, "unmute")
-    # Mic monitoring through to the speaker would loop radio RX back into radio TX.
-    _amixer(card, "sset", "Mic", "playback", "mute")
+    """Set interface mixer levels on whatever playback/capture controls the chip has."""
+    ctrls = mixer_controls(card)
+    for c in ctrls:
+        ref = f"{c['name']},{c['index']}"
+        caps = c["caps"]
+        if "auto gain" in c["name"].lower() or c["name"].lower().endswith("agc"):
+            if cfg.audio_disable_agc:
+                _amixer(card, "sset", ref, "off")
+            continue
+        # A capture source that also has a playback volume is a monitor path (e.g. CM108 'Mic'
+        # playback): it would feed radio RX straight back into radio TX, so mute it.
+        is_monitor = c["name"].lower().startswith(("mic", "line", "capture")) and ("pvolume" in caps or "pvolume-joined" in caps)
+        if is_monitor:
+            _amixer(card, "sset", ref, "playback", "0%", "mute")
+        elif cfg.audio_speaker_level and ("pvolume" in caps or "pvolume-joined" in caps):
+            _amixer(card, "sset", ref, "playback", cfg.audio_speaker_level, "unmute")
+            log.info("ALSA mixer: %r playback -> %s", c["name"], cfg.audio_speaker_level)
+        if cfg.audio_mic_level and ("cvolume" in caps or "cvolume-joined" in caps):
+            _amixer(card, "sset", ref, "capture", cfg.audio_mic_level, "cap")
+            log.info("ALSA mixer: %r capture -> %s", c["name"], cfg.audio_mic_level)
+
+
+def card_busy(card: SoundCard) -> list[str]:
+    """PCM substreams of the card that are open elsewhere (USB cards allow one user at a time)."""
+    busy = []
+    for st in sorted(glob.glob(f"/proc/asound/card{card.index}/pcm*/sub*/status")):
+        try:
+            text = open(st).read()
+        except OSError:
+            continue
+        if "closed" not in text:
+            pid = re.search(r"owner_pid\s*:\s*(\d+)", text)
+            busy.append(f"{st.split('/')[4]}{' (pid ' + pid.group(1) + ')' if pid else ''}")
+    return busy
 
 
 class AlsaAudio:
     def __init__(self, cfg, card: SoundCard, process):
+        busy = card_busy(card)
+        if busy:
+            raise RuntimeError(
+                f"sound card {card.index} ({card.id}) is already in use ({', '.join(busy)}). "
+                "The bridge service is probably running: stop it first with "
+                "`docker compose stop radio-gateway`, run the tool, then `docker compose start radio-gateway`.")
         write_asoundrc(card)
         apply_mixer(cfg, card)
         import sounddevice as sd  # import after ~/.asoundrc exists so PortAudio sees 'radio'
@@ -69,9 +121,12 @@ class AlsaAudio:
                 idx = i
                 break
         if idx is None:
-            raise RuntimeError("PortAudio did not expose the 'radio' ALSA PCM")
+            names = [d["name"] for d in sd.query_devices()]
+            raise RuntimeError(f"PortAudio could not open card {card.index} ({card.id}) through the 'radio' PCM "
+                               f"(devices it sees: {names}). Check `aplay -l` / `arecord -l` on the host and that "
+                               "nothing else (PulseAudio/PipeWire) holds the card.")
         self.stream = sd.Stream(device=(idx, idx), samplerate=SR, blocksize=BLOCK, channels=(1, 1),
-                                dtype="int16", latency="low", callback=self._cb,
+                                dtype="int16", latency=cfg.audio_latency_ms / 1000, callback=self._cb,
                                 finished_callback=self._finished)
 
     def _cb(self, indata, outdata, frames, t, status):
