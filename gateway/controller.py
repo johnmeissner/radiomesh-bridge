@@ -114,6 +114,7 @@ class Controller:
         self.out_dbfs = -120.0
         self.cos_raw = False
         self.tx_peak = 0.0
+        self.ka_gain = 1.0
         self.keepalive = (ToneGen(cfg.autoptt_keepalive_hz, cfg.autoptt_keepalive_dbfs)
                           if cfg.ptt_type == "audio" and cfg.autoptt_keepalive_hz > 0 else None)
         self.counters = {"rx": 0, "tx": 0, "rx_timeouts": 0, "tx_timeouts": 0, "ids": 0}
@@ -257,7 +258,15 @@ class Controller:
         else:
             out = np.zeros(n, np.int16)
         if self.keepalive is not None and st in (State.TX_LEAD, State.TX, State.CWID):
-            out = np.clip(out.astype(np.float32) + self.keepalive.next(n), -32768, 32767).astype(np.int16)
+            ka = self.keepalive.next(n)
+            duck = self.cfg.autoptt_keepalive_duck_db
+            if duck > 0:
+                # duck while the voice is clearly louder than the keep-alive; come back within one block
+                voice = st != State.TX_LEAD and level_dbfs(out) > self.cfg.autoptt_keepalive_dbfs
+                target = 10 ** (-duck / 20) if voice else 1.0
+                ka *= np.linspace(self.ka_gain, target, n, dtype=np.float32)
+                self.ka_gain = target
+            out = np.clip(out.astype(np.float32) + ka, -32768, 32767).astype(np.int16)
         if st in (State.TX_LEAD, State.TX, State.CWID):
             pk = int(np.max(np.abs(out.astype(np.int32)))) if n else 0
             self.tx_peak = max(self.tx_peak * 0.97, pk)

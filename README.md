@@ -76,10 +76,17 @@ docker compose run --rm radio-gateway meter            # 3) receive level / VOX
 docker compose up -d
 ```
 
-1. **`keepalive-probe`** plays out-of-band tones (40/60 Hz, below the radio's mic high-pass; 3.5/4.5 kHz, above
-   its voice filter) at rising levels. Answer y when the radio stays keyed for the whole 2 s. It prints
-   `AUTOPTT_KEEPALIVE_HZ`, `AUTOPTT_KEEPALIVE_DBFS` and `TX_DELAY_MS`. This fixes cut-off first words and
-   drop-outs. Afterwards, check on a second radio that the tone isn't audible on the air.
+1. **`keepalive-probe`** plays out-of-band tones at rising levels, least audible first: 12, 9, 7 and 6 kHz (far
+   above the radio's voice filter), then 4.5/3.5 kHz, then 60/40 Hz. Answer y when the radio stays keyed for the
+   whole 2 s. It stops at the first frequency that works and prints `AUTOPTT_KEEPALIVE_HZ`,
+   `AUTOPTT_KEEPALIVE_DBFS` and `TX_DELAY_MS`. This fixes cut-off first words and drop-outs.
+
+   Then listen on a second radio while someone talks from the mesh:
+   - **The tone is audible:** run the probe again and answer `s` to skip that frequency. To test one frequency
+     directly: `keepalive-probe 10000`.
+   - **Only the lower frequencies key the cable:** try `AUTOPTT_KEEPALIVE_DUCK_DB=20`. The tone then drops back
+     while someone is talking and only fills the pauses. Check for mid-sentence drop-outs afterwards: ducking
+     works only if speech alone holds the cable keyed.
 2. **`level-probe`** keys up and plays a 1 kHz tone from -9 dBFS downwards. Answer y at the first step that sounds
    like a pure whistle on a second radio, with no buzz or rasp and keyed the whole time. It prints `TX_PEAK_DBFS`
    (3 dB under that step). Voice peaks never exceed it, and the AGC keeps average speech about 15 dB lower.

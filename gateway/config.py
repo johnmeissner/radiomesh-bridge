@@ -85,6 +85,9 @@ class Config:
     # through pauses (and during TX_DELAY). 0 = off.
     autoptt_keepalive_hz: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_HZ", 0.0))
     autoptt_keepalive_dbfs: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_DBFS", -30.0))
+    # Lower the keep-alive by this many dB while voice is present (0 = off). Only safe if speech
+    # alone keeps the cable keyed; test before relying on it.
+    autoptt_keepalive_duck_db: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_DUCK_DB", 0.0))
 
     # COS / carrier detect
     cos_type: str = field(default_factory=lambda: _s("COS_TYPE", "cm108").lower())  # cm108|serial|vox|none|sim

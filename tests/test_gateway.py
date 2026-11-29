@@ -365,3 +365,22 @@ def test_autoptt_defaults_hardware_level_full_and_agc_fits_under_ceiling(monkeyp
     assert cfg.tx_agc_effective_target == -42.0
     monkeypatch.setenv("PTT_TYPE", "cm108")
     assert Config().audio_speaker_level == ""
+
+
+def test_keepalive_ducks_under_voice(monkeypatch):
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch, PTT_TYPE="audio", AUTOPTT_KEEPALIVE_HZ="12000",
+                                         AUTOPTT_KEEPALIVE_DBFS="-36", AUTOPTT_KEEPALIVE_DUCK_DB="20",
+                                         TX_HPF_HZ="0", TX_AGC="false")
+    mix.flag = True
+    step(ctl, clk, 0.2)
+    assert ctl.state == State.TX
+
+    def ka_level(out):
+        spec = np.abs(np.fft.rfft(out.astype(np.float64)))
+        return spec[int(12000 * out.size / SR)]
+
+    quiet = ctl.process(np.zeros(BLOCK, np.int16))            # no voice: full keep-alive
+    mix.push(1, make_tone(0.2, 1000, -15).tobytes())           # voice: keep-alive ducked
+    for _ in range(3):
+        loud = ctl.process(np.zeros(BLOCK, np.int16))
+    assert ka_level(loud) < ka_level(quiet) / 5

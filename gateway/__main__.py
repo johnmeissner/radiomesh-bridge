@@ -1,6 +1,6 @@
 """radiomesh-radio-gateway: bridge an analog radio (USB audio interface) into the Mumble mesh.
 
-usage: python -m gateway [run|detect|ptt-test SECONDS|tone SECONDS [HZ]|meter [SECONDS]|keepalive-probe|level-probe|status]
+usage: python -m gateway [run|detect|ptt-test SECONDS|tone SECONDS [HZ]|meter [SECONDS]|keepalive-probe [HZ ...]|level-probe|status]
 """
 from __future__ import annotations
 
@@ -274,13 +274,18 @@ def tone(cfg: Config, seconds: float, hz: float) -> int:
     return 0
 
 
-PROBE_FREQS = (40.0, 60.0, 3500.0, 4500.0)   # below the radio's mic high-pass / above its voice low-pass
-PROBE_LEVELS = (-42.0, -36.0, -30.0, -24.0, -18.0, -12.0, -6.0)
+# Least audible on the air first: far above the radio's voice low-pass (and the receiver's de-emphasis),
+# then just above it, then below the mic high-pass.
+PROBE_FREQS = (12000.0, 9000.0, 7000.0, 6000.0, 4500.0, 3500.0, 60.0, 40.0)
+PROBE_LEVELS = (-48.0, -42.0, -36.0, -30.0, -24.0, -18.0, -12.0)
 VOICE_LEVELS = (-9.0, -12.0, -15.0, -18.0, -21.0, -24.0, -27.0, -30.0, -33.0, -36.0)
 
 
-def keepalive_probe(cfg: Config) -> int:
-    """Interactive: find the quietest out-of-band tone that keys an auto-PTT cable (APRS-K1 PRO)."""
+def keepalive_probe(cfg: Config, freqs: tuple[float, ...] = PROBE_FREQS) -> int:
+    """Interactive: find the least audible tone that keys an auto-PTT cable (APRS-K1 PRO).
+
+    Frequencies are tried in order of preference; the first one that keys wins.
+    """
     from .dsp import ToneGen
     card = _card(cfg)
     cur: list = [None]
@@ -292,10 +297,12 @@ def keepalive_probe(cfg: Config) -> int:
     audio = _audio(cfg, card, proc)
     audio.start()
     print("Watch the radio's TX LED. Each test plays a tone for 2 s. Answer y if the radio keyed\n"
-          "and STAYED keyed for the whole 2 s, n if not, q to stop.\n")
+          "and STAYED keyed for the whole 2 s, n if not, s to skip to the next frequency, q to stop.\n")
     found = []
     try:
-        for hz in PROBE_FREQS:
+        for hz in freqs:
+            if found:
+                break
             for db in PROBE_LEVELS:
                 input(f"[enter] to play {hz:.0f} Hz at {db:.0f} dBFS ")
                 cur[0] = ToneGen(hz, db)
@@ -304,6 +311,8 @@ def keepalive_probe(cfg: Config) -> int:
                 ans = input("  keyed the whole time? [y/N/q] ").strip().lower()
                 if ans == "q":
                     raise KeyboardInterrupt
+                if ans == "s":
+                    break
                 if ans == "y":
                     found.append((hz, db))
                     break
@@ -317,11 +326,11 @@ def keepalive_probe(cfg: Config) -> int:
         print("No out-of-band tone keyed the cable. Leave AUTOPTT_KEEPALIVE_HZ=0, or use a CM108/serial\n"
               "interface with real PTT for voice.")
         return 1
-    for hz, db in found:
-        print(f"  {hz:.0f} Hz keys at {db:.0f} dBFS")
-    hz, db = found[0]  # lowest frequency that worked: furthest below the radio's mic high-pass
-    print("\nPut this in .env (6 dB margin over the threshold), then listen on a second radio to\n"
-          "make sure the tone isn't audible on the air:\n")
+    hz, db = found[0]
+    print(f"  {hz:.0f} Hz keys at {db:.0f} dBFS")
+    print("\nPut this in .env (6 dB margin over the threshold), then listen on a second radio while\n"
+          "someone talks from the mesh. If the tone is still audible, run keepalive-probe again and\n"
+          "answer s at this frequency to try the next one, or try AUTOPTT_KEEPALIVE_DUCK_DB (README).\n")
     print(f"AUTOPTT_KEEPALIVE_HZ={hz:.0f}\nAUTOPTT_KEEPALIVE_DBFS={min(db + 6, -12):.0f}\nTX_DELAY_MS=300")
     return 0
 
@@ -462,7 +471,7 @@ def _tool(cfg: Config, cmd: str, argv: list[str]) -> int:
     if cmd == "level-probe":
         return level_probe(cfg)
     if cmd == "keepalive-probe":
-        return keepalive_probe(cfg)
+        return keepalive_probe(cfg, tuple(float(a) for a in argv[1:]) or PROBE_FREQS)
     if cmd == "meter":
         return meter(cfg, float(argv[1]) if len(argv) > 1 else 3600.0)
     if cmd == "status":
