@@ -331,3 +331,26 @@ Simple mixer control 'Auto Gain Control',0
     assert ["sset", "Mic,0", "playback", "0%", "mute"] in sets          # monitor path muted, never raised
     assert ["sset", "Mic,0", "capture", "60%", "cap"] in sets
     assert ["sset", "Auto Gain Control,0", "off"] in sets
+
+
+def test_debug_recorder_writes_stereo_tx_file(monkeypatch, tmp_path):
+    import glob, time as _t, wave
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch, DEBUG_RECORD="true", DEBUG_RECORD_DIR=str(tmp_path))
+    mix.flag = True
+    mix.push(1, (np.ones(960 * 20) * 3000).astype(np.int16).tobytes())
+    for _ in range(15):
+        step(ctl, clk, 0.02)
+        ctl.process(np.zeros(BLOCK, np.int16))
+    mix.flag = False
+    step(ctl, clk, 0.7)
+    for _ in range(50):
+        files = glob.glob(str(tmp_path / "tx-*.wav"))
+        if files:
+            break
+        _t.sleep(0.02)
+    assert files
+    _t.sleep(0.1)
+    with wave.open(files[0]) as w:
+        assert w.getnchannels() == 2 and w.getnframes() > 0
+        x = np.frombuffer(w.readframes(w.getnframes()), np.int16).reshape(-1, 2)
+    assert np.abs(x[:, 0]).max() >= 2999   # left: mesh audio as received

@@ -9,7 +9,10 @@
 from __future__ import annotations
 
 import enum
+import glob
 import logging
+import os
+import wave
 import threading
 import time
 
@@ -19,6 +22,61 @@ from .dsp import Agc, Chain, Mixer, ToneGen, cw_samples, level_dbfs
 from .hardware import COS, PTT, Debounced
 
 log = logging.getLogger("gateway.ctl")
+
+
+class Recorder:
+    """DEBUG_RECORD: one stereo WAV per transmission / reception.
+
+    tx-*.wav  left = mesh audio as it arrived (mixed talkers, before any processing)
+              right = exactly what was sent to the radio interface
+    rx-*.wav  left = radio audio as received, right = what was sent to the mesh
+    If the left channel already sounds clipped, the problem is upstream (talker / mesh links);
+    if only the radio does, it is the analog level after the interface.
+    """
+
+    def __init__(self, directory: str, keep: int):
+        self.dir, self.keep = directory, keep
+        self.kind: str | None = None
+        self.left: list[np.ndarray] = []
+        self.right: list[np.ndarray] = []
+        self.lock = threading.Lock()
+        os.makedirs(directory, exist_ok=True)
+
+    def transition(self, old: "State", new: "State") -> None:
+        keyed = (State.TX_LEAD, State.TX, State.CWID)
+        with self.lock:
+            if new == State.RX or (new in keyed and old not in keyed):
+                self._flush()
+                self.kind = "rx" if new == State.RX else "tx"
+            elif new == State.IDLE:
+                self._flush()
+
+    def add(self, left: np.ndarray, right: np.ndarray) -> None:
+        with self.lock:
+            if self.kind is not None:
+                self.left.append(np.clip(left, -32768, 32767).astype(np.int16))
+                self.right.append(np.asarray(right, np.int16))
+
+    def _flush(self) -> None:
+        if self.kind and self.left:
+            stereo = np.stack([np.concatenate(self.left), np.concatenate(self.right)], axis=1)
+            path = os.path.join(self.dir, f"{self.kind}-{time.strftime('%Y%m%d-%H%M%S')}.wav")
+            threading.Thread(target=self._write, args=(path, stereo), daemon=True).start()
+        self.kind, self.left, self.right = None, [], []
+
+    def _write(self, path: str, stereo: np.ndarray) -> None:
+        with wave.open(path, "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(48000)
+            w.writeframes(stereo.tobytes())
+        peak = 20 * np.log10(max(1, int(np.abs(stereo[:, 1].astype(np.int32)).max())) / 32767)
+        src = 20 * np.log10(max(1, int(np.abs(stereo[:, 0].astype(np.int32)).max())) / 32767)
+        log.info("recorded %s (%.1fs, source peak %.1f dBFS, sent peak %.1f dBFS)",
+                 path, stereo.shape[0] / 48000, src, peak)
+        files = sorted(glob.glob(os.path.join(self.dir, "*.wav")))
+        for old in files[: max(0, len(files) - self.keep)]:
+            os.remove(old)
 
 
 class State(str, enum.Enum):
@@ -59,11 +117,14 @@ class Controller:
         self.keepalive = (ToneGen(cfg.autoptt_keepalive_hz, cfg.autoptt_keepalive_dbfs)
                           if cfg.ptt_type == "audio" and cfg.autoptt_keepalive_hz > 0 else None)
         self.counters = {"rx": 0, "tx": 0, "rx_timeouts": 0, "tx_timeouts": 0, "ids": 0}
+        self.recorder = Recorder(cfg.debug_record_dir, cfg.debug_record_keep) if cfg.debug_record else None
 
     # ------------------------------------------------------------------ helpers
     def _go(self, st: State, now: float) -> None:
         if st != self.state:
             log.info("%s -> %s", self.state.value, st.value)
+            if self.recorder is not None:
+                self.recorder.transition(self.state, st)
             self.state, self.since = st, now
 
     def _key(self, on: bool) -> None:
@@ -178,11 +239,16 @@ class Controller:
         self.cos_src.feed_level(self.in_dbfs, now)
         st = self.state
 
+        raw = None
         if st == State.RX:
-            self.send(self.rx_chain(inblock))
+            sent = self.rx_chain(inblock)
+            self.send(sent)
+            if self.recorder is not None:
+                self.recorder.add(inblock, sent)
 
         if st == State.TX:
-            out = self.tx_chain(self.mixer.pull(n))
+            raw = self.mixer.pull(n)
+            out = self.tx_chain(raw)
         elif st == State.CWID and (cw := self.cw) is not None:  # local ref: tick() may clear self.cw
             out = cw[self.cw_pos:self.cw_pos + n]
             self.cw_pos += n
@@ -195,6 +261,8 @@ class Controller:
         if st in (State.TX_LEAD, State.TX, State.CWID):
             pk = int(np.max(np.abs(out.astype(np.int32)))) if n else 0
             self.tx_peak = max(self.tx_peak * 0.97, pk)
+            if self.recorder is not None:
+                self.recorder.add(np.zeros(n) if raw is None else raw, out)
         self.out_dbfs = level_dbfs(out)
         return out
 
@@ -220,5 +288,8 @@ class Controller:
 
     def shutdown(self) -> None:
         with self.lock:
+            if self.recorder is not None:
+                with self.recorder.lock:
+                    self.recorder._flush()
             self._key(False)
             self.state = State.IDLE

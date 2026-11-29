@@ -96,6 +96,15 @@ docker compose up -d
 | `mesh_underruns` climbing, `jitter_ms` near 300 | the link to the node is bursty; gaps are network, not radio. Check node latency in `detect` |
 | `audio_xruns` climbing | sound-card buffer underruns (crackles); raise `AUDIO_LATENCY_MS` to 150 |
 
+To find where the clipping happens, set `DEBUG_RECORD=true` and restart. Each transmission is saved as a stereo WAV
+in `./data/recordings`: the left channel is the mesh audio as it arrived, and the right channel is exactly what
+was sent to the cable.
+
+- **Left channel already clipped:** the problem is upstream: the talker's mic/app, or the mesh links.
+- **Left clean, right clipped:** lower `TX_PEAK_DBFS`.
+- **Both clean but the radio sounds clipped:** the analog level after the cable is too hot. Lower
+  `AUDIO_SPEAKER_LEVEL`.
+
 ## Wiring a CM108 fob
 
 | Fob signal | Radio | Notes |

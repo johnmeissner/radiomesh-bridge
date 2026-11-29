@@ -56,7 +56,8 @@ class Config:
     audio_backend: str = field(default_factory=lambda: _s("AUDIO_BACKEND", "alsa").lower())
     audio_device: str = field(default_factory=lambda: _s("AUDIO_DEVICE", "auto"))
     audio_mic_level: str = field(default_factory=lambda: _s("AUDIO_MIC_LEVEL"))
-    audio_speaker_level: str = field(default_factory=lambda: _s("AUDIO_SPEAKER_LEVEL"))
+    # Never leave the interface at its power-on level (often 100%: far too hot for a radio mic input)
+    audio_speaker_level: str = field(default_factory=lambda: _s("AUDIO_SPEAKER_LEVEL", "50%"))
     audio_disable_agc: bool = field(default_factory=lambda: _b("AUDIO_DISABLE_AGC", True))
     rx_gain_db: float = field(default_factory=lambda: _f("RX_GAIN_DB", 0.0))   # radio -> mesh
     tx_gain_db: float = field(default_factory=lambda: _f("TX_GAIN_DB", 0.0))   # mesh -> radio
@@ -108,6 +109,11 @@ class Config:
     cwid_wpm: int = field(default_factory=lambda: _i("CWID_WPM", 20))
     cwid_tone_hz: float = field(default_factory=lambda: _f("CWID_TONE_HZ", 800.0))
     cwid_level_dbfs: float = field(default_factory=lambda: _f("CWID_LEVEL_DBFS", -12.0))
+
+    # diagnostics: stereo WAV per transmission (see controller.Recorder)
+    debug_record: bool = field(default_factory=lambda: _b("DEBUG_RECORD", False))
+    debug_record_dir: str = field(default_factory=lambda: _s("DEBUG_RECORD_DIR", "/data/recordings"))
+    debug_record_keep: int = field(default_factory=lambda: _i("DEBUG_RECORD_KEEP", 20))
 
     # health endpoint
     health_bind: str = field(default_factory=lambda: _s("HEALTH_BIND", "127.0.0.1:8088"))
