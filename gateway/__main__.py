@@ -382,6 +382,14 @@ def main(argv: list[str]) -> int:
     cmd = argv[0] if argv else "run"
     if cmd == "run":
         return run(cfg)
+    try:
+        return _tool(cfg, cmd, argv)
+    except RuntimeError as e:
+        print(f"error: {e}")
+        return 1
+
+
+def _tool(cfg: Config, cmd: str, argv: list[str]) -> int:
     if cmd == "detect":
         return detect(cfg)
     if cmd == "ptt-test":

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import glob
 import os
 import re
 import subprocess
@@ -85,8 +86,28 @@ def apply_mixer(cfg, card: SoundCard) -> None:
             log.info("ALSA mixer: %r capture -> %s", c["name"], cfg.audio_mic_level)
 
 
+def card_busy(card: SoundCard) -> list[str]:
+    """PCM substreams of the card that are open elsewhere (USB cards allow one user at a time)."""
+    busy = []
+    for st in sorted(glob.glob(f"/proc/asound/card{card.index}/pcm*/sub*/status")):
+        try:
+            text = open(st).read()
+        except OSError:
+            continue
+        if "closed" not in text:
+            pid = re.search(r"owner_pid\s*:\s*(\d+)", text)
+            busy.append(f"{st.split('/')[4]}{' (pid ' + pid.group(1) + ')' if pid else ''}")
+    return busy
+
+
 class AlsaAudio:
     def __init__(self, cfg, card: SoundCard, process):
+        busy = card_busy(card)
+        if busy:
+            raise RuntimeError(
+                f"sound card {card.index} ({card.id}) is already in use ({', '.join(busy)}). "
+                "The bridge service is probably running: stop it first with "
+                "`docker compose stop radio-gateway`, run the tool, then `docker compose start radio-gateway`.")
         write_asoundrc(card)
         apply_mixer(cfg, card)
         import sounddevice as sd  # import after ~/.asoundrc exists so PortAudio sees 'radio'
@@ -100,7 +121,10 @@ class AlsaAudio:
                 idx = i
                 break
         if idx is None:
-            raise RuntimeError("PortAudio did not expose the 'radio' ALSA PCM")
+            names = [d["name"] for d in sd.query_devices()]
+            raise RuntimeError(f"PortAudio could not open card {card.index} ({card.id}) through the 'radio' PCM "
+                               f"(devices it sees: {names}). Check `aplay -l` / `arecord -l` on the host and that "
+                               "nothing else (PulseAudio/PipeWire) holds the card.")
         self.stream = sd.Stream(device=(idx, idx), samplerate=SR, blocksize=BLOCK, channels=(1, 1),
                                 dtype="int16", latency=cfg.audio_latency_ms / 1000, callback=self._cb,
                                 finished_callback=self._finished)

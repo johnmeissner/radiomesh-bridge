@@ -60,13 +60,15 @@ decides the radio is receiving when the audio level rises (VOX). The defaults in
 - **Radio TOT** a little longer than `TX_TIMEOUT_S` (e.g. 240 s) as a backstop.
 - **Volume knob:** this sets the receive level into the bridge. Set it once with `meter`, then leave it.
 
-**Setup**, in this order:
+**Setup**, in this order. The tools need the sound card to themselves, so stop the service first:
 
 ```bash
+docker compose stop radio-gateway
 docker compose run --rm radio-gateway detect           # cable shows up as a USB sound card + its mixer controls
 docker compose run --rm radio-gateway keepalive-probe  # find a tone that keys the cable (answer y/n)
 docker compose run --rm radio-gateway tone 5 1000      # set the transmit level
 docker compose run --rm radio-gateway meter            # set the receive level / VOX
+docker compose up -d
 ```
 
 1. **Keep-alive (fixes clipped first words and drop-outs).** The cable keys only while it hears audio. On its
