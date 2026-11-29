@@ -60,29 +60,29 @@ decides the radio is receiving when the audio level rises (VOX). The defaults in
 - **Radio TOT** a little longer than `TX_TIMEOUT_S` (e.g. 240 s) as a backstop.
 - **Volume knob:** this sets the receive level into the bridge. Set it once with `meter`, then leave it.
 
-**Setup**, in this order. The tools need the sound card to themselves, so stop the service first:
+**Setup**, in this order. The tools need the sound card to themselves, so stop the service first.
+
+The cable needs a **strong** signal to key and the radio needs a **weak** one for clean audio, so the two are set
+separately. The cable's hardware level stays at 100% (`AUDIO_SPEAKER_LEVEL=100%`). An out-of-band keep-alive tone
+does the keying, and the voice level is set in software with `TX_PEAK_DBFS`. Don't turn `AUDIO_SPEAKER_LEVEL`
+down: below the cable's trigger level nothing transmits at all.
 
 ```bash
 docker compose stop radio-gateway
-docker compose run --rm radio-gateway detect           # cable shows up as a USB sound card + its mixer controls
-docker compose run --rm radio-gateway keepalive-probe  # find a tone that keys the cable (answer y/n)
-docker compose run --rm radio-gateway tone 5 1000      # set the transmit level
-docker compose run --rm radio-gateway meter            # set the receive level / VOX
+docker compose run --rm radio-gateway detect           # cable = USB sound card, its 'PCM' control at 100%
+docker compose run --rm radio-gateway keepalive-probe  # 1) a tone that keys the cable -> 3 lines for .env
+docker compose run --rm radio-gateway level-probe      # 2) voice level, loud to quiet -> TX_PEAK_DBFS for .env
+docker compose run --rm radio-gateway meter            # 3) receive level / VOX
 docker compose up -d
 ```
 
-1. **Keep-alive (fixes clipped first words and drop-outs).** The cable keys only while it hears audio. On its
-   own it keys late, after the first syllable is already lost, and it drops on quiet syllables and pauses.
-   `keepalive-probe` plays out-of-band tones (40/60 Hz, below the radio's mic high-pass; 3.5/4.5 kHz, above its
-   voice filter) at rising levels. You confirm whether the radio stays keyed, and it prints the three `.env` lines
-   to use (`AUTOPTT_KEEPALIVE_HZ`, `AUTOPTT_KEEPALIVE_DBFS`, `TX_DELAY_MS=300`). Afterwards, listen on a second
-   radio to make sure the tone isn't audible on the air.
-2. **Transmit level (fixes distortion).** `tone 5 1000` plays at `TX_PEAK_DBFS` (-9 dBFS), the loudest the bridge
-   will ever send. Every talker is first levelled by the AGC, and anything louder is limited. Lower
-   `AUDIO_SPEAKER_LEVEL` (start at 50%, re-run `tone` after each change) until a second radio or deviation meter
-   shows about 90% of the radio's maximum deviation (≈2.2 kHz narrowband, ≈4.5 kHz wideband), and the tone sounds
-   clean, not buzzy. If it still distorts at low settings, the radio's mic input is overloaded. Lower
-   `TX_PEAK_DBFS` (e.g. -15) instead of the mixer.
+1. **`keepalive-probe`** plays out-of-band tones (40/60 Hz, below the radio's mic high-pass; 3.5/4.5 kHz, above
+   its voice filter) at rising levels. Answer y when the radio stays keyed for the whole 2 s. It prints
+   `AUTOPTT_KEEPALIVE_HZ`, `AUTOPTT_KEEPALIVE_DBFS` and `TX_DELAY_MS`. This fixes cut-off first words and
+   drop-outs. Afterwards, check on a second radio that the tone isn't audible on the air.
+2. **`level-probe`** keys up and plays a 1 kHz tone from -9 dBFS downwards. Answer y at the first step that sounds
+   like a pure whistle on a second radio, with no buzz or rasp and keyed the whole time. It prints `TX_PEAK_DBFS`
+   (3 dB under that step). Voice peaks never exceed it, and the AGC keeps average speech about 15 dB lower.
 3. **Receive level:** run `meter` with squelch closed. The level should sit well below `VOX_THRESHOLD_DBFS`
    (-35 dBFS). On a received signal, voice peaks should reach about -12 dBFS; adjust the volume knob, then
    `AUDIO_MIC_LEVEL` / `RX_GAIN_DB`.
@@ -91,7 +91,7 @@ docker compose up -d
 
 | Field | Meaning |
 |---|---|
-| `tx_limited_blocks` climbing | mesh audio is hitting the ceiling; normal for loud talkers. If it sounds distorted, lower `AUDIO_SPEAKER_LEVEL` |
+| `tx_limited_blocks` climbing | mesh audio is hitting the ceiling; normal for loud talkers. If it sounds distorted, lower `TX_PEAK_DBFS` |
 | `tx_agc_gain_db` | how much the AGC is boosting or cutting the current talker |
 | `mesh_underruns` climbing, `jitter_ms` near 300 | the link to the node is bursty; gaps are network, not radio. Check node latency in `detect` |
 | `audio_xruns` climbing | sound-card buffer underruns (crackles); raise `AUDIO_LATENCY_MS` to 150 |
@@ -101,9 +101,9 @@ in `./data/recordings`: the left channel is the mesh audio as it arrived, and th
 was sent to the cable.
 
 - **Left channel already clipped:** the problem is upstream: the talker's mic/app, or the mesh links.
-- **Left clean, right clipped:** lower `TX_PEAK_DBFS`.
-- **Both clean but the radio sounds clipped:** the analog level after the cable is too hot. Lower
-  `AUDIO_SPEAKER_LEVEL`.
+- **Left clean, right clipped:** the bridge is overdriving the audio; lower `TX_PEAK_DBFS`.
+- **Both clean but the radio sounds clipped:** the level after the cable is too hot. Lower `TX_PEAK_DBFS`
+  (for auto-PTT cables, not `AUDIO_SPEAKER_LEVEL`).
 
 ## Wiring a CM108 fob
 
@@ -182,7 +182,8 @@ Every setting is in [`.env.example`](.env.example) with comments. The most used 
 | `MUMBLE_PASSWORD`, `MUMBLE_CHANNEL`, `MUMBLE_TOKENS` | – / `Radio` / – | server password, room, ACL tokens |
 | `PTT_TYPE` / `COS_TYPE` | `audio` / `vox` (APRS-K1 PRO) | see the interface table |
 | `AUTOPTT_KEEPALIVE_HZ`, `AUTOPTT_KEEPALIVE_DBFS` | 0 (off) / -30 | holds auto-PTT cables keyed (`keepalive-probe`) |
-| `AUDIO_SPEAKER_LEVEL`, `TX_PEAK_DBFS` | 50% / -9 | max transmit level (`tone`) |
+| `AUDIO_SPEAKER_LEVEL` | 100% for auto-PTT | hardware level; keep high so the cable keys |
+| `TX_PEAK_DBFS` | -9 | voice volume / max transmit level (`level-probe`) |
 | `TX_AGC`, `TX_AGC_TARGET_DBFS` | on / -24 | levels mesh talkers |
 | `VOX_THRESHOLD_DBFS`, `VOX_HANG_MS` | -35 / 600 | VOX carrier detect |
 | `RX_GAIN_DB`, `TX_GAIN_DB`, `AUDIO_MIC_LEVEL` | 0 / 0 / – | trims |

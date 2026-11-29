@@ -354,3 +354,14 @@ def test_debug_recorder_writes_stereo_tx_file(monkeypatch, tmp_path):
         assert w.getnchannels() == 2 and w.getnframes() > 0
         x = np.frombuffer(w.readframes(w.getnframes()), np.int16).reshape(-1, 2)
     assert np.abs(x[:, 0]).max() >= 2999   # left: mesh audio as received
+
+
+def test_autoptt_defaults_hardware_level_full_and_agc_fits_under_ceiling(monkeypatch):
+    monkeypatch.setenv("PTT_TYPE", "audio")
+    monkeypatch.delenv("AUDIO_SPEAKER_LEVEL", raising=False)
+    monkeypatch.setenv("TX_PEAK_DBFS", "-27")
+    cfg = Config()
+    assert cfg.audio_speaker_level == "100%"
+    assert cfg.tx_agc_effective_target == -42.0
+    monkeypatch.setenv("PTT_TYPE", "cm108")
+    assert Config().audio_speaker_level == ""

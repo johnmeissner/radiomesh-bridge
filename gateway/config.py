@@ -56,8 +56,10 @@ class Config:
     audio_backend: str = field(default_factory=lambda: _s("AUDIO_BACKEND", "alsa").lower())
     audio_device: str = field(default_factory=lambda: _s("AUDIO_DEVICE", "auto"))
     audio_mic_level: str = field(default_factory=lambda: _s("AUDIO_MIC_LEVEL"))
-    # Never leave the interface at its power-on level (often 100%: far too hot for a radio mic input)
-    audio_speaker_level: str = field(default_factory=lambda: _s("AUDIO_SPEAKER_LEVEL", "50%"))
+    # Hardware playback level. Blank: 100% for auto-PTT cables (they need a strong signal to key;
+    # voice level is then set in software with TX_PEAK_DBFS), otherwise left as is.
+    audio_speaker_level: str = field(default_factory=lambda: _s(
+        "AUDIO_SPEAKER_LEVEL", "100%" if _s("PTT_TYPE", "cm108").lower() == "audio" else ""))
     audio_disable_agc: bool = field(default_factory=lambda: _b("AUDIO_DISABLE_AGC", True))
     rx_gain_db: float = field(default_factory=lambda: _f("RX_GAIN_DB", 0.0))   # radio -> mesh
     tx_gain_db: float = field(default_factory=lambda: _f("TX_GAIN_DB", 0.0))   # mesh -> radio
@@ -122,6 +124,11 @@ class Config:
     sim_input_wav: str = field(default_factory=lambda: _s("SIM_INPUT_WAV"))
     sim_output_wav: str = field(default_factory=lambda: _s("SIM_OUTPUT_WAV"))
     sim_cos_schedule: str = field(default_factory=lambda: _s("SIM_COS_SCHEDULE"))
+
+    @property
+    def tx_agc_effective_target(self) -> float:
+        """AGC target kept >= 15 dB under the ceiling so speech peaks fit instead of being squashed."""
+        return min(self.tx_agc_target_dbfs, self.tx_peak_dbfs - 15.0)
 
     def validate(self) -> None:
         if not self.mumble_host and not self.mumble_nodes:

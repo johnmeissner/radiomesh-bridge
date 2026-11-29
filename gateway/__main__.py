@@ -1,6 +1,6 @@
 """radiomesh-radio-gateway: bridge an analog radio (USB audio interface) into the Mumble mesh.
 
-usage: python -m gateway [run|detect|ptt-test SECONDS|tone SECONDS [HZ]|meter [SECONDS]|keepalive-probe|status]
+usage: python -m gateway [run|detect|ptt-test SECONDS|tone SECONDS [HZ]|meter [SECONDS]|keepalive-probe|level-probe|status]
 """
 from __future__ import annotations
 
@@ -275,7 +275,8 @@ def tone(cfg: Config, seconds: float, hz: float) -> int:
 
 
 PROBE_FREQS = (40.0, 60.0, 3500.0, 4500.0)   # below the radio's mic high-pass / above its voice low-pass
-PROBE_LEVELS = (-42.0, -36.0, -30.0, -24.0, -18.0)
+PROBE_LEVELS = (-42.0, -36.0, -30.0, -24.0, -18.0, -12.0, -6.0)
+VOICE_LEVELS = (-9.0, -12.0, -15.0, -18.0, -21.0, -24.0, -27.0, -30.0, -33.0, -36.0)
 
 
 def keepalive_probe(cfg: Config) -> int:
@@ -322,6 +323,68 @@ def keepalive_probe(cfg: Config) -> int:
     print("\nPut this in .env (6 dB margin over the threshold), then listen on a second radio to\n"
           "make sure the tone isn't audible on the air:\n")
     print(f"AUTOPTT_KEEPALIVE_HZ={hz:.0f}\nAUTOPTT_KEEPALIVE_DBFS={min(db + 6, -12):.0f}\nTX_DELAY_MS=300")
+    return 0
+
+
+def level_probe(cfg: Config) -> int:
+    """Interactive: step a 1 kHz tone down until it sounds clean on a second radio -> TX_PEAK_DBFS."""
+    from .dsp import ToneGen
+    if cfg.ptt_type == "audio" and cfg.autoptt_keepalive_hz <= 0:
+        print("PTT_TYPE=audio without a keep-alive: quiet test tones won't key the cable.\n"
+              "Run keepalive-probe first and put its lines in .env.")
+        return 1
+    card = _card(cfg)
+    ptt = make_ptt(cfg, card)
+    ka = (ToneGen(cfg.autoptt_keepalive_hz, cfg.autoptt_keepalive_dbfs)
+          if cfg.ptt_type == "audio" else None)
+    cur: list = [None]
+
+    def proc(inb):
+        out = np.zeros(inb.size, np.float32)
+        if cur[0] is not None:
+            out += cur[0].next(inb.size)
+            if ka is not None:
+                out += ka.next(inb.size)
+        return np.clip(out, -32768, 32767).astype(np.int16)
+
+    audio = _audio(cfg, card, proc)
+    audio.start()
+    print(f"Listen on a second radio. Hardware level AUDIO_SPEAKER_LEVEL={cfg.audio_speaker_level or 'unchanged'}.\n"
+          "Each step keys up and plays 1 kHz for 3 s, starting loud. Answer y at the FIRST level that\n"
+          "sounds clean (a pure whistle, no buzz/rasp, radio keyed the whole time), q to stop.\n")
+    chosen = None
+    try:
+        for db in VOICE_LEVELS:
+            input(f"[enter] to play {db:.0f} dBFS ")
+            ptt.set(True)
+            time.sleep(cfg.tx_delay_ms / 1000 if ka is None else 0)
+            if ka is not None:
+                cur[0] = ToneGen(0.0, -120.0)        # keep-alive only for the lead-in
+                time.sleep(max(cfg.tx_delay_ms, 300) / 1000)
+            cur[0] = ToneGen(1000.0, db)
+            time.sleep(3.0)
+            cur[0] = None
+            ptt.set(False)
+            ans = input("  clean and keyed the whole time? [y/N/q] ").strip().lower()
+            if ans == "q":
+                break
+            if ans == "y":
+                chosen = db
+                break
+    except (KeyboardInterrupt, EOFError):
+        pass
+    finally:
+        cur[0] = None
+        ptt.set(False)
+        audio.stop()
+    print()
+    if chosen is None:
+        print("No level chosen. If even -36 dBFS distorts, the problem is not level: check the cable seating\n"
+              "in the K1 jack and try a second radio.")
+        return 1
+    peak = chosen - 3  # 3 dB headroom under the first clean level
+    print(f"Put this in .env (voice peaks will never exceed it; speech averages ~15 dB lower):\n\n"
+          f"TX_PEAK_DBFS={peak:.0f}")
     return 0
 
 
@@ -396,6 +459,8 @@ def _tool(cfg: Config, cmd: str, argv: list[str]) -> int:
         return ptt_test(cfg, float(argv[1]) if len(argv) > 1 else 2.0)
     if cmd == "tone":
         return tone(cfg, float(argv[1]) if len(argv) > 1 else 5.0, float(argv[2]) if len(argv) > 2 else 1000.0)
+    if cmd == "level-probe":
+        return level_probe(cfg)
     if cmd == "keepalive-probe":
         return keepalive_probe(cfg)
     if cmd == "meter":

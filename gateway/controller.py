@@ -95,7 +95,7 @@ class Controller:
         self.cos = Debounced(cos, cfg.cos_debounce_ms)
         self.rx_chain = Chain(cfg.rx_hpf_hz, cfg.rx_gain_db)
         self.tx_chain = Chain(cfg.tx_hpf_hz, cfg.tx_gain_db,
-                              agc=Agc(cfg.tx_agc_target_dbfs, cfg.tx_agc_max_gain_db) if cfg.tx_agc else None,
+                              agc=Agc(cfg.tx_agc_effective_target, cfg.tx_agc_max_gain_db) if cfg.tx_agc else None,
                               ceiling_dbfs=cfg.tx_peak_dbfs)
         self.state = State.IDLE
         self.lock = threading.RLock()
