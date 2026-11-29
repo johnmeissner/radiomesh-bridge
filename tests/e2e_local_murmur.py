@@ -18,7 +18,7 @@ import wave
 
 import numpy as np
 import pymumble_py3 as pymumble
-from pymumble_py3.constants import PYMUMBLE_CLBK_SOUNDRECEIVED
+from pymumble_py3.constants import PYMUMBLE_CLBK_SOUNDRECEIVED, PYMUMBLE_CLBK_TEXTMESSAGERECEIVED
 
 HOST, PORT, PW, SUPW = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 SR = 48000
@@ -60,14 +60,17 @@ listener = client("listener")
 listener.channels.find_by_name("Radio").move_in()
 heard = []
 listener.callbacks.set_callback(PYMUMBLE_CLBK_SOUNDRECEIVED, lambda u, c: heard.append((u["name"], c.pcm)))
+texts = []
+listener.callbacks.set_callback(PYMUMBLE_CLBK_TEXTMESSAGERECEIVED, lambda m: texts.append(m.message))
 
 env = dict(os.environ, GATEWAY_NAME="RG-Test", MUMBLE_NODES=f"{HOST}:{PORT}", MUMBLE_PASSWORD=PW,
            MUMBLE_CHANNEL="Radio", AUDIO_BACKEND="sim", PTT_TYPE="sim", COS_TYPE="sim",
            SIM_INPUT_WAV=inwav, SIM_OUTPUT_WAV=outwav, SIM_COS_SCHEDULE="2-5", DATA_DIR=tmp,
-           CWID_CALLSIGN="N0CALL", HEALTH_BIND="127.0.0.1:18088", LOG_LEVEL="INFO", PYTHONPATH=ROOT)
+           CWID_CALLSIGN="N0CALL", HEALTH_BIND="127.0.0.1:18088", ANNOUNCE="all", LOG_LEVEL="INFO", PYTHONPATH=ROOT)
 AUTOPTT = os.environ.get("E2E_MODE") == "aprs-k1-pro"
 if AUTOPTT:  # BTECH APRS-K1 PRO style: cable keys on audio, COS from VOX
-    env.update(PTT_TYPE="audio", COS_TYPE="vox", AUTOPTT_KEEPALIVE_HZ="25")
+    env.update(PTT_TYPE="audio", COS_TYPE="vox", AUTOPTT_KEEPALIVE_HZ="25", AUTOPTT_KEEPALIVE_DBFS="-30",
+               TX_PEAK_DBFS="-9")  # test needs the voice well above the keep-alive to measure it
 gw = subprocess.Popen([sys.executable, "-m", "gateway"], env=env, cwd=ROOT,
                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 try:
@@ -85,13 +88,19 @@ try:
     talker.channels.find_by_name("Radio").move_in()
     time.sleep(0.5)
     talker.sound_output.add_sound(tone(2, 600).tobytes())
-    time.sleep(7)  # 2 s audio + hang + CW ID
+    time.sleep(10)  # 2 s audio + hang + CW ID, then the over ends and is announced
+    comment = " | ".join(json.load(urllib.request.urlopen("http://127.0.0.1:18088/status", timeout=3))["last_heard"])
     talker.stop()
 finally:
     gw.terminate()
     out_log = gw.communicate(timeout=10)[0]
     listener.stop()
 
+print("channel texts:", texts)
+print("bridge last_heard / comment:", comment)
+assert any("radio traffic" in t for t in texts), "no radio-traffic announcement"
+assert any("sent to radio: talker" in t for t in texts), "no mesh->radio announcement naming the talker"
+assert "Last radio traffic" in comment and "Last sent to radio: talker" in comment
 print("---- gateway log ----")
 print(out_log)
 with wave.open(outwav) as w:

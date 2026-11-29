@@ -32,6 +32,11 @@ def _l(name: str) -> list[str]:
     return [p.strip() for p in _s(name).split(",") if p.strip()]
 
 
+def _autoptt() -> bool:
+    """PTT_TYPE=audio (BTECH APRS-K1 PRO style cable): some defaults differ, tuned on real hardware."""
+    return _s("PTT_TYPE", "cm108").lower() == "audio"
+
+
 @dataclass
 class Config:
     # identity
@@ -59,7 +64,7 @@ class Config:
     # Hardware playback level. Blank: 100% for auto-PTT cables (they need a strong signal to key;
     # voice level is then set in software with TX_PEAK_DBFS), otherwise left as is.
     audio_speaker_level: str = field(default_factory=lambda: _s(
-        "AUDIO_SPEAKER_LEVEL", "100%" if _s("PTT_TYPE", "cm108").lower() == "audio" else ""))
+        "AUDIO_SPEAKER_LEVEL", "100%" if _autoptt() else ""))
     audio_disable_agc: bool = field(default_factory=lambda: _b("AUDIO_DISABLE_AGC", True))
     rx_gain_db: float = field(default_factory=lambda: _f("RX_GAIN_DB", 0.0))   # radio -> mesh
     tx_gain_db: float = field(default_factory=lambda: _f("TX_GAIN_DB", 0.0))   # mesh -> radio
@@ -72,7 +77,7 @@ class Config:
     tx_agc: bool = field(default_factory=lambda: _b("TX_AGC", True))
     tx_agc_target_dbfs: float = field(default_factory=lambda: _f("TX_AGC_TARGET_DBFS", -24.0))
     tx_agc_max_gain_db: float = field(default_factory=lambda: _f("TX_AGC_MAX_GAIN_DB", 12.0))
-    tx_peak_dbfs: float = field(default_factory=lambda: _f("TX_PEAK_DBFS", -9.0))
+    tx_peak_dbfs: float = field(default_factory=lambda: _f("TX_PEAK_DBFS", -36.0 if _autoptt() else -9.0))
 
     # PTT
     # cm108 | serial | audio (cable/radio keys itself on audio, e.g. BTECH APRS-K1 PRO) | none | sim
@@ -83,8 +88,8 @@ class Config:
     ptt_invert: bool = field(default_factory=lambda: _b("PTT_INVERT", False))
     # PTT_TYPE=audio: tone mixed under the audio while keyed so the cable's auto-PTT stays keyed
     # through pauses (and during TX_DELAY). 0 = off.
-    autoptt_keepalive_hz: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_HZ", 0.0))
-    autoptt_keepalive_dbfs: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_DBFS", -30.0))
+    autoptt_keepalive_hz: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_HZ", 12000.0 if _autoptt() else 0.0))
+    autoptt_keepalive_dbfs: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_DBFS", -36.0))
     # Lower the keep-alive by this many dB while voice is present (0 = off). Only safe if speech
     # alone keeps the cable keyed; test before relying on it.
     autoptt_keepalive_duck_db: float = field(default_factory=lambda: _f("AUTOPTT_KEEPALIVE_DUCK_DB", 0.0))
@@ -102,7 +107,7 @@ class Config:
     # timing (repeater-controller style)
     rx_hang_ms: int = field(default_factory=lambda: _i("RX_HANG_MS", 250))
     rx_timeout_s: int = field(default_factory=lambda: _i("RX_TIMEOUT_S", 180))
-    tx_delay_ms: int = field(default_factory=lambda: _i("TX_DELAY_MS", 200))
+    tx_delay_ms: int = field(default_factory=lambda: _i("TX_DELAY_MS", 300 if _autoptt() else 200))
     tx_hang_ms: int = field(default_factory=lambda: _i("TX_HANG_MS", 600))
     tx_timeout_s: int = field(default_factory=lambda: _i("TX_TIMEOUT_S", 180))
     cos_ignore_after_tx_ms: int = field(default_factory=lambda: _i("COS_IGNORE_AFTER_TX_MS", 400))
@@ -119,6 +124,11 @@ class Config:
     debug_record: bool = field(default_factory=lambda: _b("DEBUG_RECORD", False))
     debug_record_dir: str = field(default_factory=lambda: _s("DEBUG_RECORD_DIR", "/data/recordings"))
     debug_record_keep: int = field(default_factory=lambda: _i("DEBUG_RECORD_KEEP", 20))
+
+    # "who transmitted last": channel text message after each over and/or a line in the bridge's comment
+    announce: str = field(default_factory=lambda: _s("ANNOUNCE", "radio").lower())  # off|radio|all
+    announce_min_s: float = field(default_factory=lambda: _f("ANNOUNCE_MIN_S", 1.5))
+    announce_comment: bool = field(default_factory=lambda: _b("ANNOUNCE_COMMENT", True))
 
     # health endpoint
     health_bind: str = field(default_factory=lambda: _s("HEALTH_BIND", "127.0.0.1:8088"))
@@ -142,6 +152,8 @@ class Config:
             raise ValueError(f"COS_TYPE must be cm108|serial|vox|none|sim, got {self.cos_type!r}")
         if self.audio_backend not in ("alsa", "sim"):
             raise ValueError(f"AUDIO_BACKEND must be alsa|sim, got {self.audio_backend!r}")
+        if self.announce not in ("off", "radio", "all"):
+            raise ValueError("ANNOUNCE must be off|radio|all")
         if self.priority not in ("radio", "mesh"):
             raise ValueError("PRIORITY must be radio|mesh")
         if self.ptt_serial_line not in ("RTS", "DTR"):

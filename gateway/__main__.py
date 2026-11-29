@@ -47,6 +47,43 @@ def _audio(cfg, card, process):
     return AlsaAudio(cfg, card, process)
 
 
+# =========================================================================== announcements
+def format_event(cfg: Config, kind: str, seconds: float, names: list[str], when: float | None = None) -> str:
+    import html
+    ts = time.strftime("%H:%M:%S", time.localtime(when))
+    gw = html.escape(cfg.gateway_name)
+    if kind == "rx":
+        return f"📻 <b>{gw}</b> radio traffic · {ts} · {seconds:.0f}s"
+    who = html.escape(", ".join(names)) if names else "mesh audio"
+    return f"🔊 <b>{gw}</b> sent to radio: {who} · {ts} · {seconds:.0f}s"
+
+
+def make_announcer(cfg: Config, link):
+    """Controller event hook -> channel text message and 'last heard' comment lines."""
+    if cfg.announce == "off" and not cfg.announce_comment:
+        return None
+    last = {"rx": None, "tx": None}
+
+    def on_event(kind: str, seconds: float, names: list[str]) -> None:
+        if seconds < cfg.announce_min_s:  # kerchunks / squelch bursts
+            return
+        import html
+        line = format_event(cfg, kind, seconds, names)
+        ts = time.strftime("%H:%M:%S")
+        if kind == "rx":
+            last["rx"] = f"📻 Last radio traffic: {ts} · {seconds:.0f}s"
+        else:
+            who = html.escape(", ".join(names)) if names else "mesh audio"
+            last["tx"] = f"🔊 Last sent to radio: {who} · {ts} · {seconds:.0f}s"
+        if cfg.announce_comment:
+            link.comment_lines = [v for v in (last["rx"], last["tx"]) if v]
+        text = line if cfg.announce == "all" or (cfg.announce == "radio" and kind == "rx") else None
+        if text or cfg.announce_comment:
+            link.post(text, update_comment=cfg.announce_comment)
+
+    return on_event
+
+
 # =========================================================================== run
 def run(cfg: Config) -> int:
     from .controller import Controller, State
@@ -61,7 +98,7 @@ def run(cfg: Config) -> int:
     cos = make_cos(cfg, card)
     mixer = Mixer(cfg.jitter_ms, jitter_max_ms=cfg.jitter_max_ms)
     link = MumbleLink(cfg, mixer.push)
-    ctl = Controller(cfg, ptt, cos, mixer, link.send)
+    ctl = Controller(cfg, ptt, cos, mixer, link.send, on_event=make_announcer(cfg, link))
     audio = _audio(cfg, card, ctl.process)
 
     stop = threading.Event()
@@ -106,6 +143,7 @@ def run(cfg: Config) -> int:
             "channel_users": link.channel_users(),
             "audio_ok": audio.healthy(),
             "audio_xruns": getattr(audio, "xruns", 0),
+            "last_heard": list(link.comment_lines),
             **ctl.status(),
         }
         st["healthy"] = st["connected"] and st["audio_ok"]

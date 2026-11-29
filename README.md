@@ -60,6 +60,10 @@ decides the radio is receiving when the audio level rises (VOX). The defaults in
 - **Radio TOT** a little longer than `TX_TIMEOUT_S` (e.g. 240 s) as a backstop.
 - **Volume knob:** this sets the receive level into the bridge. Set it once with `meter`, then leave it.
 
+**Defaults that work** with the APRS-K1 PRO on a Baofeng: `AUDIO_SPEAKER_LEVEL=100%`,
+`AUTOPTT_KEEPALIVE_HZ=12000`, `AUTOPTT_KEEPALIVE_DBFS=-36`, `TX_PEAK_DBFS=-36` and `TX_DELAY_MS=300`. These are
+the built-in defaults with `PTT_TYPE=audio`. The probes below are for checking a different radio or cable.
+
 **Setup**, in this order. The tools need the sound card to themselves, so stop the service first.
 
 The cable needs a **strong** signal to key and the radio needs a **weak** one for clean audio, so the two are set
@@ -172,11 +176,30 @@ interface is replugged. On a shared host you can drop `privileged` and use cgrou
       - "c 241:* rmw"   # hidraw - check: grep hidraw /proc/devices
 ```
 
+## Who transmitted last
+
+After each transmission the bridge posts a message in its channel, and keeps the latest one of each kind in its
+Mumble comment (hover over or click the bridge user):
+
+```
+📻 RG-DePere-MURS radio traffic · 15:02:11 · 8s
+🔊 RG-DePere-MURS sent to radio: alice · 15:03:40 · 12s
+```
+
+- **`ANNOUNCE=radio`** (default) posts only radio traffic into the mesh. Mumble users already see who is
+  talking on the mesh side.
+- **`ANNOUNCE=all`** also posts each mesh→radio over, with the names of the mesh users who were transmitted.
+- **`ANNOUNCE=off`** stops channel messages. `ANNOUNCE_COMMENT=false` stops comment updates.
+- **`ANNOUNCE_MIN_S`** (default 1.5 s) skips kerchunks and squelch bursts.
+
+Analog FM doesn't carry the caller's identity, so radio traffic is reported by bridge, time and length.
+Talkers relayed from other nodes show up under the mesh link user's name (e.g. `[link]rn1.radio`).
+
 ## Status endpoint
 
 `GET http://127.0.0.1:8088/health` returns 200 when the bridge is connected and audio is running, otherwise 503.
 `/status` always returns 200. Both return the same JSON: node + latency, channel users, state
-(`idle/rx/tx_lead/tx/cwid`), PTT/COS, levels, current mesh talkers, counters.
+(`idle/rx/tx_lead/tx/cwid`), PTT/COS, levels, current mesh talkers, `last_heard`, counters.
 
 ## Configuration
 
@@ -188,13 +211,13 @@ Every setting is in [`.env.example`](.env.example) with comments. The most used 
 | `MUMBLE_HOST` / `MUMBLE_NODES` | `mumble.radiomesh.me` / – | where to find nodes |
 | `MUMBLE_PASSWORD`, `MUMBLE_CHANNEL`, `MUMBLE_TOKENS` | – / `Radio` / – | server password, room, ACL tokens |
 | `PTT_TYPE` / `COS_TYPE` | `audio` / `vox` (APRS-K1 PRO) | see the interface table |
-| `AUTOPTT_KEEPALIVE_HZ`, `AUTOPTT_KEEPALIVE_DBFS` | 0 (off) / -30 | holds auto-PTT cables keyed (`keepalive-probe`) |
+| `AUTOPTT_KEEPALIVE_HZ`, `AUTOPTT_KEEPALIVE_DBFS` | 12000 / -36 with `PTT_TYPE=audio` | holds auto-PTT cables keyed (`keepalive-probe`) |
 | `AUDIO_SPEAKER_LEVEL` | 100% for auto-PTT | hardware level; keep high so the cable keys |
-| `TX_PEAK_DBFS` | -9 | voice volume / max transmit level (`level-probe`) |
+| `TX_PEAK_DBFS` | -36 with `PTT_TYPE=audio`, else -9 | voice volume / max transmit level (`level-probe`) |
 | `TX_AGC`, `TX_AGC_TARGET_DBFS` | on / -24 | levels mesh talkers |
 | `VOX_THRESHOLD_DBFS`, `VOX_HANG_MS` | -35 / 600 | VOX carrier detect |
 | `RX_GAIN_DB`, `TX_GAIN_DB`, `AUDIO_MIC_LEVEL` | 0 / 0 / – | trims |
-| `TX_DELAY_MS`, `TX_HANG_MS`, `RX_HANG_MS` | 0 / 600 / 250 | timing |
+| `TX_DELAY_MS`, `TX_HANG_MS`, `RX_HANG_MS` | 300 (audio) or 200 / 600 / 250 | timing |
 | `TX_TIMEOUT_S`, `RX_TIMEOUT_S` | 180 | time-out timers |
 | `PRIORITY` | `radio` | who wins on doubling |
 | `CWID_CALLSIGN` | – | enables CW ID |

@@ -249,7 +249,7 @@ def test_autoptt_keepalive_only_while_keyed(monkeypatch):
 
 
 def test_autoptt_without_keepalive_is_silent_when_no_audio(monkeypatch):
-    ctl, clk, cos, mix, ptt, sent = make(monkeypatch, PTT_TYPE="audio")
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch, PTT_TYPE="audio", AUTOPTT_KEEPALIVE_HZ="0")
     mix.flag = True
     step(ctl, clk, 0.2)
     assert ctl.state == State.TX
@@ -384,3 +384,55 @@ def test_keepalive_ducks_under_voice(monkeypatch):
     for _ in range(3):
         loud = ctl.process(np.zeros(BLOCK, np.int16))
     assert ka_level(loud) < ka_level(quiet) / 5
+
+
+def test_aprs_k1_pro_defaults(monkeypatch):
+    for k in ("AUTOPTT_KEEPALIVE_HZ", "AUTOPTT_KEEPALIVE_DBFS", "TX_PEAK_DBFS", "TX_DELAY_MS", "AUDIO_SPEAKER_LEVEL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PTT_TYPE", "audio")
+    c = Config()
+    assert (c.autoptt_keepalive_hz, c.autoptt_keepalive_dbfs, c.tx_peak_dbfs, c.tx_delay_ms, c.audio_speaker_level) \
+        == (12000.0, -36.0, -36.0, 300, "100%")
+    monkeypatch.setenv("PTT_TYPE", "cm108")
+    c = Config()
+    assert (c.autoptt_keepalive_hz, c.tx_peak_dbfs, c.tx_delay_ms) == (0.0, -9.0, 200)
+
+
+def test_over_events_report_duration_and_talkers(monkeypatch):
+    events = []
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch)
+    ctl.on_event = lambda *e: events.append(e)
+    cos.on = True
+    step(ctl, clk, 2.0)
+    cos.on = False
+    step(ctl, clk, 0.3)
+    mix.push(7, np.zeros(960, np.int16).tobytes(), "alice")
+    mix.push(8, np.zeros(960, np.int16).tobytes(), "[link]rn1.radio")
+    mix.flag = True
+    step(ctl, clk, 3.0)
+    mix.flag = False
+    step(ctl, clk, 0.7)
+    assert events[0][0] == "rx" and 2.0 <= events[0][1] < 2.4
+    assert events[1][0] == "tx" and 3.0 <= events[1][1] < 3.8 and events[1][2] == ["[link]rn1.radio", "alice"]
+
+
+def test_announcer_filters_and_formats(monkeypatch):
+    from gateway.__main__ import make_announcer
+
+    class FakeLink:
+        def __init__(self):
+            self.posts, self.comment_lines = [], []
+
+        def post(self, text, update_comment=False):
+            self.posts.append((text, update_comment))
+    monkeypatch.setenv("GATEWAY_NAME", "RG-DePere-MURS")
+    monkeypatch.setenv("ANNOUNCE", "radio")
+    link = FakeLink()
+    ev = make_announcer(Config(), link)
+    ev("rx", 0.5, [])                      # kerchunk: ignored
+    ev("rx", 8.2, [])
+    ev("tx", 5.0, ["alice"])               # ANNOUNCE=radio: comment only, no channel text
+    assert len(link.posts) == 2
+    assert "radio traffic" in link.posts[0][0] and "RG-DePere-MURS" in link.posts[0][0] and "8s" in link.posts[0][0]
+    assert link.posts[1] == (None, True)
+    assert any("alice" in l for l in link.comment_lines) and any("radio traffic" in l for l in link.comment_lines)

@@ -88,7 +88,7 @@ class State(str, enum.Enum):
 
 
 class Controller:
-    def __init__(self, cfg, ptt: PTT, cos: COS, mixer: Mixer, send, clock=time.monotonic):
+    def __init__(self, cfg, ptt: PTT, cos: COS, mixer: Mixer, send, clock=time.monotonic, on_event=None):
         self.cfg = cfg
         self.ptt, self.cos_src, self.mixer, self.send = ptt, cos, mixer, send
         self.clock = clock
@@ -118,6 +118,8 @@ class Controller:
         self.keepalive = (ToneGen(cfg.autoptt_keepalive_hz, cfg.autoptt_keepalive_dbfs)
                           if cfg.ptt_type == "audio" and cfg.autoptt_keepalive_hz > 0 else None)
         self.counters = {"rx": 0, "tx": 0, "rx_timeouts": 0, "tx_timeouts": 0, "ids": 0}
+        self.on_event = on_event  # (kind "rx"|"tx", seconds, mesh talker names)
+        self.tx_start = 0.0
         self.recorder = Recorder(cfg.debug_record_dir, cfg.debug_record_keep) if cfg.debug_record else None
 
     # ------------------------------------------------------------------ helpers
@@ -126,7 +128,24 @@ class Controller:
             log.info("%s -> %s", self.state.value, st.value)
             if self.recorder is not None:
                 self.recorder.transition(self.state, st)
+            self._events(self.state, st, now)
             self.state, self.since = st, now
+
+    def _events(self, old: State, new: State, now: float) -> None:
+        keyed = (State.TX_LEAD, State.TX, State.CWID)
+        if new in keyed and old not in keyed:
+            self.tx_start = now
+        ev = None
+        if old == State.RX:
+            self.mixer.take_names()  # mesh audio heard during RX was dropped, not transmitted
+            ev = ("rx", now - self.since, [])
+        elif old in keyed and new not in keyed:
+            ev = ("tx", now - self.tx_start, self.mixer.take_names())
+        if ev and self.on_event is not None:
+            try:
+                self.on_event(*ev)
+            except Exception:
+                log.exception("event hook failed")
 
     def _key(self, on: bool) -> None:
         if self.ptt.keyed != on:
@@ -175,6 +194,7 @@ class Controller:
         if self.tx_locked and now - self.last_mesh >= c.tx_hang_ms / 1000:
             log.info("TX lockout cleared")
             self.tx_locked = False
+            self.mixer.take_names()
         if self.tx_locked:
             self.mixer.discard()
 
@@ -261,8 +281,9 @@ class Controller:
             ka = self.keepalive.next(n)
             duck = self.cfg.autoptt_keepalive_duck_db
             if duck > 0:
-                # duck while the voice is clearly louder than the keep-alive; come back within one block
-                voice = st != State.TX_LEAD and level_dbfs(out) > self.cfg.autoptt_keepalive_dbfs
+                # duck while a mesh talker is actually speaking (judged on the incoming audio, since the
+                # outgoing voice may be set quieter than the keep-alive); back up within one block
+                voice = raw is not None and level_dbfs(raw) > -50.0
                 target = 10 ** (-duck / 20) if voice else 1.0
                 ka *= np.linspace(self.ka_gain, target, n, dtype=np.float32)
                 self.ka_gain = target

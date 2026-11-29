@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import logging
 import os
+import queue
 import subprocess
 import threading
 import time
@@ -62,6 +63,9 @@ class MumbleLink:
         self.ignore = {u.lower() for u in cfg.mumble_ignore_users}
         self.cert, self.key = ensure_certificate(cfg.data_dir, cfg.gateway_name)
         self.tx_seconds = 0.0
+        self.comment_lines: list[str] = []
+        self._outbox: "queue.Queue[tuple[str | None, bool]]" = queue.Queue(maxsize=50)
+        threading.Thread(target=self._sender, name="mumble-text", daemon=True).start()
 
     # ------------------------------------------------------------------ connection
     def connect(self, node: Node, timeout: float = 15.0) -> bool:
@@ -140,11 +144,37 @@ class MumbleLink:
         log.error("server did not move us into %r (ACL? MUMBLE_TOKENS?)", self.cfg.mumble_channel)
         return False
 
+    def _comment_html(self) -> str:
+        head = html.escape(f"{self.cfg.mumble_comment} · {self.cfg.gateway_name}")
+        return "<br>".join([head, *self.comment_lines])
+
     def _set_comment(self) -> None:
         try:
-            self.m.users.myself.comment(html.escape(f"{self.cfg.mumble_comment} · {self.cfg.gateway_name}"))
+            self.m.users.myself.comment(self._comment_html())
         except Exception as e:
             log.debug("could not set comment: %s", e)
+
+    # ------------------------------------------------------------------ text (never blocks the caller)
+    def post(self, text_html: str | None, update_comment: bool = False) -> None:
+        try:
+            self._outbox.put_nowait((text_html, update_comment))
+        except queue.Full:
+            log.debug("text outbox full; dropping message")
+
+    def _sender(self) -> None:
+        while True:
+            text, comment = self._outbox.get()
+            if not self.is_connected():
+                continue
+            m = self.m
+            try:
+                if text:
+                    me = m.users.myself
+                    m.channels[me["channel_id"]].send_text_message(text)
+                if comment:
+                    m.users.myself.comment(self._comment_html())
+            except Exception as e:
+                log.warning("could not send channel text: %s", e)
 
     def _stop(self, m) -> None:
         try:

@@ -226,6 +226,7 @@ class Mixer:
         self.lock = threading.Lock()
         self.last_push = -1e9
         self.talkers: dict[int, str] = {}
+        self.heard: set[str] = set()  # names since the last take_names()
 
     def push(self, session: int, pcm: bytes, name: str = "") -> None:
         a = np.frombuffer(pcm, dtype=np.int16)
@@ -248,6 +249,8 @@ class Mixer:
                 s.primed = True
             self.last_push = now
             self.talkers[session] = name
+            if name:
+                self.heard.add(name)
 
     def active(self, now: float, quiet_ms: int = 100) -> bool:
         """True while any talker has buffered audio or sent a packet recently."""
@@ -291,6 +294,11 @@ class Mixer:
     def discard(self) -> None:
         with self.lock:
             self.streams.clear()
+
+    def take_names(self) -> list[str]:
+        with self.lock:
+            names, self.heard = sorted(self.heard), set()
+        return names
 
     def jitter_ms(self) -> list[int]:
         with self.lock:
