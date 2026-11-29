@@ -1,0 +1,184 @@
+# radiomesh-bridge
+
+Connects an analog radio to the **radiomesh Mumble mesh** (radiomesh server apps) through a USB audio interface.
+The bridge joins a mesh channel as a normal Mumble user. It sends what the radio hears into the channel, and it
+transmits what people in the channel say. The mesh already links same-named rooms across nodes, so a radio at one
+site can be heard by radios and app users at every other site.
+
+```
+  radio ──RX audio──▶ USB interface ──▶ radiomesh-bridge ──TLS──▶ nearest mesh node (mumble.radiomesh.me)
+  radio ◀─TX audio/PTT─             ◀──                  ◀──      └─ linked rooms on every other node
+```
+
+Like the mesh nodes, it runs entirely in Docker Compose (NetBird included, as an optional profile). Images for
+amd64 and arm64 (Raspberry Pi 4/5) are built by GitHub Actions: `ghcr.io/johnmeissner/radiomesh-bridge`.
+
+## Supported interfaces
+
+| Interface | PTT | Carrier detect | Settings |
+|---|---|---|---|
+| **BTECH APRS-K1 PRO** (default) | cable keys the radio on audio | VOX on RX audio | `PTT_TYPE=audio` `COS_TYPE=vox` |
+| CM108/CM119 fob (AllStar RIM/URI style) | GPIO over hidraw | HID input (VOLDN) | `PTT_TYPE=cm108` `COS_TYPE=cm108` |
+| USB sound card + USB-serial | RTS/DTR | CTS/DSR/CD/RI | `PTT_TYPE=serial` `COS_TYPE=serial` |
+| Anything + radio's own VOX | radio VOX | VOX | `PTT_TYPE=none` `COS_TYPE=vox` |
+
+## Features
+
+- **Auto-detection:** finds the USB sound card, preferring C-Media; for CM108 it pairs the hidraw on the same USB
+  device. The card is opened through an ALSA `plug` PCM, so its native rate and channel count don't matter.
+- **Node selection:** resolves every A/AAAA record of `mumble.radiomesh.me` (or an explicit `MUMBLE_NODES` list,
+  e.g. NetBird addresses) and probes each one with the Mumble UDP ping (TCP connect as a fallback). It connects to
+  the fastest node and fails over to the next one. While idle it re-checks every 15 min and moves only if another
+  node is faster by more than a set margin.
+- **Repeater-controller logic:** half-duplex arbitration (radio or mesh priority), TX delay, hang times, debounced
+  COS, a COS-ignore window after unkey, and RX/TX time-out timers with lockout. A stuck COS or a runaway talker
+  can't hold the channel.
+- **Audio:** per-talker jitter buffers that mix several simultaneous mesh talkers. 300 Hz linear-phase high-pass
+  filters strip CTCSS from receive audio and keep it out of transmit audio. Gain and soft limiter.
+- **Auto-PTT keep-alive** (optional, for cables like the APRS-K1 PRO): a low tone held under the audio while keyed,
+  so the cable doesn't drop PTT between words.
+- **CW ID** (optional): sent at the end of a transmission when due, or as a pending ID once the interval passes.
+  Uses standard 10-minute rules.
+- **Ops:** persistent client certificate (stable identity that can be registered), JSON status endpoint, Docker
+  healthcheck. On hardware loss (interface unplugged) it releases PTT and exits so Docker restarts it.
+
+## BTECH APRS-K1 PRO
+
+The APRS-K1 PRO plugs into the radio's Kenwood K1 two-pin jack and the host's USB-C port. It has a built-in
+auto-PTT: whenever the bridge plays audio, the cable keys the radio. It has no carrier-detect line, so the bridge
+decides the radio is receiving when the audio level rises (VOX). The defaults in `.env.example` are set for it.
+
+**Radio settings** (Baofeng/BTECH menu names):
+
+- **Radio VOX off.** The cable does the keying.
+- **Dual watch (TDR) off.** The bridge should hear only its own channel.
+- **Squelch 3–5, and use CTCSS/DCS tone squelch** on the receive channel. With VOX-based COS, anything that opens
+  the squelch (noise, other users, intermod) is sent to the mesh. Tone squelch keeps that out.
+- **STE (squelch tail elimination) on**, roger beep off, key beep off, voice prompts off. Otherwise these get
+  sent to the mesh.
+- **Radio TOT** a little longer than `TX_TIMEOUT_S` (e.g. 240 s) as a backstop.
+- **Volume knob:** this sets the receive level into the bridge. Set it once with `meter`, then leave it.
+
+**Setup:**
+
+```bash
+docker compose run --rm radio-gateway detect        # the APRS-K1 PRO shows up as a USB sound card
+docker compose run --rm radio-gateway ptt-test 3    # plays a 1 kHz tone: the radio must key for 3 s
+docker compose run --rm radio-gateway meter         # open squelch / talk on another radio:
+                                                    #   COS=ON with voice, off when quiet
+docker compose run --rm radio-gateway tone 5 1000   # TX level: adjust AUDIO_SPEAKER_LEVEL / TX_GAIN_DB
+```
+
+1. **Receive level:** run `meter` with squelch closed. The level should sit well below `VOX_THRESHOLD_DBFS`
+   (-35 dBFS). On a received signal, voice peaks should reach about -12 dBFS; adjust the volume knob, then
+   `AUDIO_MIC_LEVEL` / `RX_GAIN_DB`.
+2. **Transmit level:** with `tone 5 1000`, set about 60% of rated deviation (≈1.5 kHz narrowband, ≈3 kHz
+   wideband) using another radio or a deviation meter. Over-driving distorts badly on these radios.
+3. **Drop-outs between words:** with no keep-alive, the cable unkeys when speech pauses longer than its own hang
+   time, which chops transmissions and causes squelch bursts. If you hear that on a test, enable the keep-alive:
+   - Run `AUTOPTT_KEEPALIVE_HZ=25 docker compose run --rm -e AUTOPTT_KEEPALIVE_HZ radio-gateway ptt-test 3`.
+     If the radio keys from the 25 Hz tone alone, set `AUTOPTT_KEEPALIVE_HZ=25` in `.env`. If it doesn't, raise
+     `AUTOPTT_KEEPALIVE_DBFS` (e.g. -24), or try 3400 Hz, which is above most radios' voice band.
+   - With the keep-alive on, also set `TX_DELAY_MS=250`. The cable then keys before the first word and stays
+     keyed through `TX_HANG_MS`.
+
+## Wiring a CM108 fob
+
+| Fob signal | Radio | Notes |
+|---|---|---|
+| Speaker out | Mic / data-in | Set the level with `tone` |
+| Mic in | Speaker / discriminator / data-out | Set the level with `meter` |
+| GPIO3 → NPN transistor/opto | PTT to ground | `PTT_CM108_GPIO` if you use another GPIO |
+| VOLDN input | COS / squelch-open | `COS_CM108_MASK=0x02`; flip `COS_INVERT` if it reads backwards |
+
+Use `TX_DELAY_MS=200` with real PTT so the radio is keyed before audio starts.
+
+## Quick start
+
+```bash
+git clone https://github.com/johnmeissner/radiomesh-bridge && cd radiomesh-bridge
+cp .env.example .env        # set GATEWAY_NAME, MUMBLE_PASSWORD, MUMBLE_CHANNEL
+docker compose pull         # or: docker compose build
+docker compose run --rm radio-gateway detect
+docker compose up -d
+docker compose logs -f radio-gateway
+docker compose exec radio-gateway python -m gateway status
+```
+
+## How it fits the mesh
+
+- **At a site with a node:** the site's Technitium server resolves `mumble.radiomesh.me` to the local node. The
+  bridge finds it on the LAN with near-zero latency, so nothing extra is needed.
+- **At a site without a node, with internet:** public DNS (Cloudflare, self-healing records) returns the live
+  public nodes. The bridge pings them all and picks the closest.
+- **At a site that can only reach private LAN nodes:** run `docker compose --profile netbird up -d` with
+  `NB_SETUP_KEY` set. NetBird's DNS forwarder sends `radiomesh.me` queries to the nodes' Technitium servers. You
+  can also list the nodes explicitly: `MUMBLE_NODES=rn1.radiomesh.me,rn2.radiomesh.me`.
+- **Channels:** set `MUMBLE_CHANNEL` to a mesh room, e.g. `Radio`, `Trunk`, `Crivitz`, `De Pere`. Use a path for
+  nested channels (`Sites/Crivitz`).
+- **Identity:** each bridge needs a unique `GATEWAY_NAME`. Its certificate lives in `./data`. You can register
+  the user on the nodes, or grant it ACLs (e.g. priority speaker), like any other user.
+
+**Avoiding loops:** two bridges in the same room whose radios can hear each other on RF form an audio loop. Put
+co-channel radios in different rooms, or list the other bridge in `MUMBLE_IGNORE_USERS`.
+
+## Several radios on one host
+
+Copy `.env` to `radio2.env` and change `GATEWAY_NAME`, `AUDIO_DEVICE` (card id or number from `detect`) and
+`HEALTH_BIND` (another port). Then uncomment the `radio-gateway-2` service in `docker-compose.yml`. Two
+APRS-K1 PROs look identical, so pick them by card number or id.
+
+## Locking down device access
+
+The default `privileged: true` with `/dev` bind-mounted survives hot-plugs, since device numbers change when an
+interface is replugged. On a shared host you can drop `privileged` and use cgroup rules instead:
+
+```yaml
+    privileged: false
+    device_cgroup_rules:
+      - "c 116:* rmw"   # ALSA
+      - "c 188:* rmw"   # ttyUSB
+      - "c 166:* rmw"   # ttyACM
+      - "c 241:* rmw"   # hidraw - check: grep hidraw /proc/devices
+```
+
+## Status endpoint
+
+`GET http://127.0.0.1:8088/health` returns 200 when the bridge is connected and audio is running, otherwise 503.
+`/status` always returns 200. Both return the same JSON: node + latency, channel users, state
+(`idle/rx/tx_lead/tx/cwid`), PTT/COS, levels, current mesh talkers, counters.
+
+## Configuration
+
+Every setting is in [`.env.example`](.env.example) with comments. The most used ones:
+
+| Variable | Default | |
+|---|---|---|
+| `GATEWAY_NAME` | `RG-<hostname>` | Mumble user name, unique on the mesh |
+| `MUMBLE_HOST` / `MUMBLE_NODES` | `mumble.radiomesh.me` / – | where to find nodes |
+| `MUMBLE_PASSWORD`, `MUMBLE_CHANNEL`, `MUMBLE_TOKENS` | – / `Radio` / – | server password, room, ACL tokens |
+| `PTT_TYPE` / `COS_TYPE` | `audio` / `vox` (APRS-K1 PRO) | see the interface table |
+| `AUTOPTT_KEEPALIVE_HZ`, `AUTOPTT_KEEPALIVE_DBFS` | 0 (off) / -30 | holds auto-PTT cables keyed |
+| `VOX_THRESHOLD_DBFS`, `VOX_HANG_MS` | -35 / 600 | VOX carrier detect |
+| `RX_GAIN_DB`, `TX_GAIN_DB`, `AUDIO_MIC_LEVEL`, `AUDIO_SPEAKER_LEVEL` | 0 | levels |
+| `TX_DELAY_MS`, `TX_HANG_MS`, `RX_HANG_MS` | 0 / 600 / 250 | timing |
+| `TX_TIMEOUT_S`, `RX_TIMEOUT_S` | 180 | time-out timers |
+| `PRIORITY` | `radio` | who wins on doubling |
+| `CWID_CALLSIGN` | – | enables CW ID |
+
+## Development
+
+```bash
+pip install -r requirements.txt pytest
+pytest tests                                   # controller, DSP, CM108, auto-PTT, node ping, sysfs pairing
+# end to end against any Mumble server that has a "Radio" channel (simulated audio/PTT/COS):
+python tests/e2e_local_murmur.py 127.0.0.1 64738 <server-password> <superuser-password>
+E2E_MODE=aprs-k1-pro python tests/e2e_local_murmur.py ...     # auto-PTT + VOX + keep-alive
+```
+
+`AUDIO_BACKEND=sim`, `PTT_TYPE=sim` and `COS_TYPE=sim` (with `SIM_INPUT_WAV`, `SIM_OUTPUT_WAV` and
+`SIM_COS_SCHEDULE="2-5"`) run the whole bridge without hardware. CI runs the unit tests on every push and publishes
+the image from `main` and from `v*` tags.
+
+Known limit: pymumble sends voice over the TCP control channel (no UDP voice). On LAN/NetBird this works fine.
+When a node dies without closing its socket, the drop is detected through Mumble's 10-second keepalive.

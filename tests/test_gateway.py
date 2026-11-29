@@ -1,0 +1,256 @@
+import socket
+import struct
+import threading
+
+import numpy as np
+
+from gateway.config import Config
+from gateway.controller import Controller, State
+from gateway.dsp import BLOCK, HighPass, Mixer, SR, cw_samples, level_dbfs, test_tone as make_tone
+from gateway.hardware import COS, NullPTT, cm108_gpio_report
+from gateway import nodes
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class FakeCOS(COS):
+    def __init__(self):
+        self.on = False
+
+    def active(self):
+        return self.on
+
+
+class FakeMixer(Mixer):
+    """Mixer whose notion of 'active' follows a flag, driven by the fake clock."""
+
+    def __init__(self):
+        super().__init__(jitter_ms=0)
+        self.flag = False
+        self.discards = 0
+
+    def active(self, now, quiet_ms=100):
+        return self.flag
+
+    def discard(self):
+        self.discards += 1
+        super().discard()
+
+
+def make(monkeypatch, **env):
+    base = dict(COS_DEBOUNCE_MS="0", RX_HANG_MS="200", TX_DELAY_MS="100", TX_HANG_MS="500",
+                COS_IGNORE_AFTER_TX_MS="300", RX_TIMEOUT_S="10", TX_TIMEOUT_S="10", CWID_CALLSIGN="")
+    base.update(env)
+    for k, v in base.items():
+        monkeypatch.setenv(k, v)
+    cfg = Config()
+    clk = FakeClock()
+    cos, mix, ptt, sent = FakeCOS(), FakeMixer(), NullPTT(), []
+    ctl = Controller(cfg, ptt, cos, mix, sent.append, clock=clk)
+    return ctl, clk, cos, mix, ptt, sent
+
+
+def step(ctl, clk, seconds, dt=0.01):
+    for _ in range(int(round(seconds / dt))):
+        clk.t += dt
+        ctl.tick()
+
+
+def test_rx_cycle(monkeypatch):
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch)
+    cos.on = True
+    step(ctl, clk, 0.05)
+    assert ctl.state == State.RX and not ptt.keyed
+    ctl.process(np.zeros(BLOCK, np.int16))
+    assert len(sent) == 1
+    cos.on = False
+    step(ctl, clk, 0.1)
+    assert ctl.state == State.RX  # still within RX hang
+    step(ctl, clk, 0.2)
+    assert ctl.state == State.IDLE
+
+
+def test_tx_cycle_with_delay_hang_and_cos_ignore(monkeypatch):
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch)
+    mix.flag = True
+    step(ctl, clk, 0.02)
+    assert ctl.state == State.TX_LEAD and ptt.keyed
+    step(ctl, clk, 0.1)
+    assert ctl.state == State.TX
+    cos.on = True  # our own carrier / squelch tail must be ignored while keyed
+    mix.flag = False
+    step(ctl, clk, 0.4)
+    assert ctl.state == State.TX and ptt.keyed
+    step(ctl, clk, 0.15)
+    assert ctl.state == State.IDLE and not ptt.keyed
+    step(ctl, clk, 0.2)
+    assert ctl.state == State.IDLE  # within COS_IGNORE_AFTER_TX
+    step(ctl, clk, 0.2)
+    assert ctl.state == State.RX
+
+
+def test_radio_priority_discards_mesh(monkeypatch):
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch)
+    cos.on = True
+    step(ctl, clk, 0.05)
+    mix.flag = True
+    step(ctl, clk, 0.5)
+    assert ctl.state == State.RX and not ptt.keyed and mix.discards > 0
+
+
+def test_mesh_priority_preempts_radio(monkeypatch):
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch, PRIORITY="mesh")
+    cos.on = True
+    step(ctl, clk, 0.05)
+    mix.flag = True
+    step(ctl, clk, 0.05)
+    assert ctl.state in (State.TX_LEAD, State.TX) and ptt.keyed
+
+
+def test_tx_timeout_and_lockout(monkeypatch):
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch, TX_TIMEOUT_S="2")
+    mix.flag = True
+    step(ctl, clk, 2.3)
+    assert ctl.state == State.IDLE and not ptt.keyed and ctl.tx_locked
+    step(ctl, clk, 1.0)
+    assert not ptt.keyed  # still locked while mesh keeps talking
+    mix.flag = False
+    step(ctl, clk, 0.6)
+    assert not ctl.tx_locked
+    mix.flag = True
+    step(ctl, clk, 0.05)
+    assert ptt.keyed
+
+
+def test_rx_timeout_lockout(monkeypatch):
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch, RX_TIMEOUT_S="1")
+    cos.on = True
+    step(ctl, clk, 1.2)
+    assert ctl.state == State.IDLE and ctl.rx_locked
+    step(ctl, clk, 1.0)
+    assert ctl.state == State.IDLE
+    cos.on = False
+    step(ctl, clk, 0.05)
+    assert not ctl.rx_locked
+
+
+def test_cwid_after_tx_then_interval(monkeypatch):
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch, CWID_CALLSIGN="N0CALL", CWID_INTERVAL_S="600")
+    mix.flag = True
+    step(ctl, clk, 0.5)
+    mix.flag = False
+    step(ctl, clk, 0.55)
+    assert ctl.state == State.CWID and ptt.keyed  # first TX ever -> ID right away, still keyed
+    while ctl.state == State.CWID:
+        ctl.process(np.zeros(BLOCK, np.int16))
+        step(ctl, clk, 0.02)
+    assert not ptt.keyed and ctl.counters["ids"] == 1
+    # another short TX: no ID needed yet, but one becomes pending and fires once the interval passes
+    mix.flag = True
+    step(ctl, clk, 0.3)
+    mix.flag = False
+    step(ctl, clk, 0.6)
+    assert ctl.state == State.IDLE and not ptt.keyed
+    clk.t += 600
+    step(ctl, clk, 0.02)
+    assert ctl.state == State.CWID
+
+
+def test_cm108_report():
+    assert cm108_gpio_report(3, True) == bytes([0, 0, 4, 4, 0])
+    assert cm108_gpio_report(3, False) == bytes([0, 0, 0, 4, 0])
+    assert cm108_gpio_report(1, True) == bytes([0, 0, 1, 1, 0])
+
+
+def test_highpass_removes_ctcss_keeps_voice():
+    hp = HighPass(300)
+    def through(hz):
+        x = make_tone(1.0, hz, -10)
+        out = np.concatenate([hp.process(x[i:i + BLOCK]) for i in range(0, x.size, BLOCK)])
+        hp.reset()
+        return level_dbfs(out[SR // 2:]) - level_dbfs(x[SR // 2:])
+    assert through(100) < -30      # CTCSS 100 Hz
+    assert through(203.5) < -20    # high CTCSS tone
+    assert abs(through(1000)) < 0.5
+    assert abs(through(500)) < 1.0
+
+
+def test_mixer_sums_and_jitter():
+    m = Mixer(jitter_ms=40)
+    a = (np.ones(960) * 1000).astype(np.int16).tobytes()
+    m.push(1, a)
+    assert not m.pull(960).any()           # not primed yet (20 ms < 40 ms)
+    m.push(1, a)
+    m.push(2, a)
+    m.push(2, a)
+    out = m.pull(960)
+    assert np.allclose(out, 2000)
+
+
+def test_cw_length():
+    s = cw_samples("E", wpm=20)
+    unit = 1.2 / 20
+    assert abs(s.size / SR - 5 * unit) < 0.01  # 2 gap + dit + 2 gap
+
+
+def test_udp_ping_against_fake_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+
+    def serve():
+        for _ in range(3):
+            data, addr = srv.recvfrom(64)
+            _, ident = struct.unpack(">IQ", data)
+            srv.sendto(struct.pack(">IQIII", 0x10500, ident, 3, 100, 72000), addr)
+    threading.Thread(target=serve, daemon=True).start()
+    r = nodes.udp_ping("127.0.0.1", port)
+    srv.close()
+    assert r is not None and r[1] == 3 and r[2] == 100
+
+
+def test_hostport_parsing():
+    assert nodes._split_hostport("rn1.radiomesh.me", 64738) == ("rn1.radiomesh.me", 64738)
+    assert nodes._split_hostport("100.64.0.5:1234", 64738) == ("100.64.0.5", 1234)
+    assert nodes._split_hostport("[fd00::1]:99", 64738) == ("fd00::1", 99)
+
+
+def test_usb_parent_pairs_card_and_hidraw(tmp_path):
+    from gateway.hardware import _usb_device_path
+    dev = tmp_path / "devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1.3"
+    card = dev / "1-1.3:1.0/sound/card1"
+    hid = dev / "1-1.3:1.3/0003:0D8C:013C.0001/hidraw/hidraw0"
+    card.mkdir(parents=True)
+    hid.mkdir(parents=True)
+    (tmp_path / "card1").symlink_to(card)
+    assert _usb_device_path(str(tmp_path / "card1")) == str(dev)
+    assert _usb_device_path(str(hid)) == str(dev)
+
+
+def test_autoptt_keepalive_only_while_keyed(monkeypatch):
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch, PTT_TYPE="audio", AUTOPTT_KEEPALIVE_HZ="25",
+                                         AUTOPTT_KEEPALIVE_DBFS="-30")
+    assert not ctl.process(np.zeros(BLOCK, np.int16)).any()      # idle: silence, cable stays unkeyed
+    mix.flag = True
+    step(ctl, clk, 0.02)
+    assert ctl.state == State.TX_LEAD
+    out = ctl.process(np.zeros(BLOCK, np.int16))
+    assert -34 < level_dbfs(out) < -32  # keep-alive (-30 dBFS peak = -33 dBFS RMS) during lead-in
+    mix.flag = False
+    step(ctl, clk, 0.7)
+    assert ctl.state == State.IDLE
+    assert not ctl.process(np.zeros(BLOCK, np.int16)).any()
+
+
+def test_autoptt_without_keepalive_is_silent_when_no_audio(monkeypatch):
+    ctl, clk, cos, mix, ptt, sent = make(monkeypatch, PTT_TYPE="audio")
+    mix.flag = True
+    step(ctl, clk, 0.2)
+    assert ctl.state == State.TX
+    assert not ctl.process(np.zeros(BLOCK, np.int16)).any()

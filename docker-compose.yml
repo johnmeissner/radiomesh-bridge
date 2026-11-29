@@ -1,0 +1,57 @@
+# radiomesh-bridge: analog radio (USB audio interface) <-> Mumble mesh
+#
+#   cp .env.example .env && $EDITOR .env
+#   docker compose run --rm radio-gateway detect      # find the interface + mesh nodes
+#   docker compose up -d
+#
+# Add the NetBird client too (gateway sites with no local mesh node):
+#   docker compose --profile netbird up -d
+
+services:
+  radio-gateway:
+    build: .
+    image: ghcr.io/johnmeissner/radiomesh-bridge:latest
+    container_name: radio-gateway
+    restart: unless-stopped
+    # host networking: uses the site's DNS (Technitium -> nearest node) and the host/NetBird routes
+    network_mode: host
+    # USB sound card, CM108 hidraw and serial ports, surviving re-plugs (hidraw/tty numbers change).
+    # See README "Locking down device access" for a non-privileged variant.
+    privileged: true
+    env_file: .env
+    volumes:
+      - /dev:/dev
+      - ./data:/data          # client certificate (stable Mumble identity)
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  # Optional: second radio on the same host. Copy .env to radio2.env, give it its own
+  # GATEWAY_NAME, AUDIO_DEVICE / PTT_DEVICE / COS_DEVICE and HEALTH_BIND port.
+  # radio-gateway-2:
+  #   image: ghcr.io/johnmeissner/radiomesh-bridge:latest
+  #   container_name: radio-gateway-2
+  #   restart: unless-stopped
+  #   network_mode: host
+  #   privileged: true
+  #   env_file: radio2.env
+  #   volumes:
+  #     - /dev:/dev
+  #     - ./data2:/data
+
+  netbird:
+    profiles: ["netbird"]
+    image: netbirdio/netbird:latest
+    container_name: netbird
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    environment:
+      NB_SETUP_KEY: ${NB_SETUP_KEY:-}
+      NB_MANAGEMENT_URL: ${NB_MANAGEMENT_URL:-https://api.netbird.io:443}
+      NB_HOSTNAME: ${NB_HOSTNAME:-}
+    volumes:
+      - netbird-client:/etc/netbird
+
+volumes:
+  netbird-client:
